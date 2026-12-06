@@ -78,6 +78,12 @@
     "default": false,
     "hint": "默认关闭，删除不可恢复。开启后，用户明确说「删掉11月20号打卡」时 AI 才会清空那一天。"
   },
+  "enable_ai_account_delete": {
+    "description": "允许 AI 注销员工记录",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启，但 AI 必须先说明会删除全部排班、打卡、工资和扣款，等用户明确回复「确认注销」后才真正删除；关闭后只能由后台按钮或 /注销 确认 操作。"
+  },
   "enable_ai_remind": {
     "description": "允许 AI 修改提醒设置",
     "type": "bool",

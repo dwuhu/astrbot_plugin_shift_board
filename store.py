@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     monthly_salary       REAL NOT NULL DEFAULT 0,
     pay_mode             TEXT NOT NULL DEFAULT 'hourly',
     overtime_rate        REAL NOT NULL DEFAULT 1.5,
+    overtime_enabled     INTEGER NOT NULL DEFAULT 1,
     absence_deduction    INTEGER NOT NULL DEFAULT 0,
     rest_day_as_overtime INTEGER NOT NULL DEFAULT 1,
     employment_stage     TEXT NOT NULL DEFAULT 'regular',
@@ -148,6 +149,20 @@ CREATE TABLE IF NOT EXISTS salary_payouts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_payouts_user_month ON salary_payouts(user_key, salary_month);
+
+CREATE TABLE IF NOT EXISTS special_rates (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_key    TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT '',
+    start_date  TEXT NOT NULL,
+    end_date    TEXT NOT NULL,
+    mode        TEXT NOT NULL DEFAULT 'day',
+    amount      REAL NOT NULL DEFAULT 0,
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_special_user_dates ON special_rates (user_key, start_date, end_date);
 """
 
 # 老版本数据库补齐新增列（升级时不丢数据）
@@ -163,6 +178,7 @@ _PROFILE_EXTRA_COLUMNS = {
     "weather_city": "TEXT NOT NULL DEFAULT ''",
     "weather_enabled": "INTEGER NOT NULL DEFAULT 1",
     "standard_hours": "REAL NOT NULL DEFAULT 8.0",
+    "overtime_enabled": "INTEGER NOT NULL DEFAULT 1",
     "overtime_alert_enabled": "INTEGER NOT NULL DEFAULT 1",
     "rest_reminder_enabled": "INTEGER NOT NULL DEFAULT 1",
     "employment_stage": "TEXT NOT NULL DEFAULT 'regular'",
@@ -183,6 +199,7 @@ _ALLOWED_FIELDS = {
     "monthly_salary",
     "pay_mode",
     "overtime_rate",
+    "overtime_enabled",
     "absence_deduction",
     "rest_day_as_overtime",
     "umo",
@@ -222,6 +239,7 @@ class UserRecord:
     weather_city: str = ""
     weather_enabled: bool = True
     standard_hours: float = 8.0
+    overtime_enabled: bool = True
     overtime_alert_enabled: bool = True
     rest_reminder_enabled: bool = True
     payday_mode: str = "month_end"
@@ -245,6 +263,7 @@ class UserRecord:
             "pay_mode": self.profile.pay_mode,
             "employment_stage": self.profile.employment_stage,
             "overtime_rate": self.profile.overtime_rate,
+            "overtime_enabled": self.profile.overtime_enabled,
             "absence_deduction": self.profile.absence_deduction,
             "rest_day_as_overtime": self.profile.rest_day_as_overtime,
             "daily_minutes": self.profile.daily_minutes,
@@ -493,6 +512,7 @@ class ShiftStore:
             monthly_salary=float(row["monthly_salary"] or 0),
             pay_mode=row["pay_mode"] or "hourly",
             overtime_rate=float(row["overtime_rate"] or 1.5),
+            overtime_enabled=bool(row["overtime_enabled"]),
             standard_hours=float(row["standard_hours"] or 8.0),
             absence_deduction=bool(row["absence_deduction"]),
             rest_day_as_overtime=bool(row["rest_day_as_overtime"]),
@@ -515,6 +535,7 @@ class ShiftStore:
             weather_city=row["weather_city"] or "",
             weather_enabled=bool(row["weather_enabled"]),
             standard_hours=float(row["standard_hours"] or 8.0),
+            overtime_enabled=bool(row["overtime_enabled"]),
             overtime_alert_enabled=bool(row["overtime_alert_enabled"]),
             rest_reminder_enabled=bool(row["rest_reminder_enabled"]),
             payday_mode=row["payday_mode"] or "month_end",
@@ -716,6 +737,37 @@ class ShiftStore:
             return await cursor.fetchone() is not None
         finally:
             await conn.close()
+
+    async def delete_user(self, user_key: str) -> dict[str, int]:
+        """注销一个用户：清空该 user_key 的全部排班、打卡、工资和设置记录。"""
+        tables = (
+            "schedules",
+            "punches",
+            "reminders",
+            "fines",
+            "month_rests",
+            "deductions",
+            "salary_records",
+            "salary_payouts",
+            "special_rates",
+            "profiles",
+        )
+        counts: dict[str, int] = {}
+        conn = await self._connect()
+        try:
+            await conn.execute("BEGIN")
+            for table in tables:
+                cursor = await conn.execute(
+                    f"DELETE FROM {table} WHERE user_key = ?", (user_key,)
+                )
+                counts[table] = max(0, int(cursor.rowcount or 0))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+        return counts
 
     async def save_schedule(self, user_key: str, month: str, slots: list[DaySlot]) -> None:
         conn = await self._connect()
@@ -1146,6 +1198,185 @@ class ShiftStore:
             await conn.close()
 
     # ------------------------------------------------------------------ #
+    # 特殊日工资（国庆等日期单独设日薪 / 时薪）
+    # ------------------------------------------------------------------ #
+    async def list_special_rates(self, user_key: str) -> list[dict]:
+        conn = await self._connect()
+        try:
+            cursor = await conn.execute(
+                "SELECT id, name, start_date, end_date, mode, amount, note, created_at"
+                " FROM special_rates WHERE user_key = ?"
+                " ORDER BY start_date, id",
+                (user_key,),
+            )
+            rows = await cursor.fetchall()
+        finally:
+            await conn.close()
+        return [
+            {
+                "id": row["id"],
+                "name": row["name"] or "特殊日",
+                "start_date": row["start_date"],
+                "end_date": row["end_date"],
+                "mode": "hour" if row["mode"] == "hour" else "day",
+                "amount": round(float(row["amount"] or 0), 2),
+                "note": row["note"] or "",
+                "created_at": row["created_at"] or "",
+            }
+            for row in rows
+        ]
+
+    @staticmethod
+    def _special_rate_dates(start_date: str, end_date: str) -> tuple[str, str]:
+        try:
+            start = datetime.strptime(str(start_date or ""), "%Y-%m-%d").date()
+            end = datetime.strptime(str(end_date or ""), "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("特殊日日期格式要写 YYYY-MM-DD") from exc
+        if start > end:
+            start, end = end, start
+        return start.isoformat(), end.isoformat()
+
+    async def _special_rate_overlap(
+        self, conn: aiosqlite.Connection, user_key: str, start: str, end: str,
+        exclude_id: int = 0,
+    ) -> dict | None:
+        cursor = await conn.execute(
+            "SELECT id, name, start_date, end_date FROM special_rates"
+            " WHERE user_key = ? AND id <> ?"
+            " AND NOT (end_date < ? OR start_date > ?)"
+            " ORDER BY id DESC LIMIT 1",
+            (user_key, int(exclude_id or 0), start, end),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def add_special_rate(
+        self,
+        user_key: str,
+        *,
+        name: str,
+        start_date: str,
+        end_date: str,
+        mode: str = "day",
+        amount: float,
+        note: str = "",
+    ) -> dict:
+        start, end = self._special_rate_dates(start_date, end_date)
+        rate_mode = "hour" if str(mode or "").lower() == "hour" else "day"
+        amount = round(max(0.0, float(amount)), 2)
+        if amount <= 0:
+            raise ValueError("特殊日金额要大于 0")
+        if amount > 1000000:
+            raise ValueError("特殊日金额不能超过 1000000")
+        rate_name = str(name or "特殊日").strip()[:20] or "特殊日"
+        conn = await self._connect()
+        try:
+            overlap = await self._special_rate_overlap(conn, user_key, start, end)
+            if overlap:
+                raise ValueError(
+                    f"日期和已有特殊日「{overlap['name']}」重叠了，"
+                    f"先把那一段删掉或改开"
+                )
+            cursor = await conn.execute(
+                "INSERT INTO special_rates"
+                " (user_key, name, start_date, end_date, mode, amount, note, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    user_key,
+                    rate_name,
+                    start,
+                    end,
+                    rate_mode,
+                    amount,
+                    str(note or "")[:80],
+                    _now(),
+                ),
+            )
+            await conn.commit()
+            return {
+                "id": int(cursor.lastrowid or 0),
+                "name": rate_name,
+                "start_date": start,
+                "end_date": end,
+                "mode": rate_mode,
+                "amount": amount,
+            }
+        finally:
+            await conn.close()
+
+    async def update_special_rate(
+        self,
+        user_key: str,
+        rate_id: int,
+        *,
+        name: str,
+        start_date: str,
+        end_date: str,
+        mode: str = "day",
+        amount: float,
+        note: str = "",
+    ) -> dict | None:
+        start, end = self._special_rate_dates(start_date, end_date)
+        rate_mode = "hour" if str(mode or "").lower() == "hour" else "day"
+        amount = round(max(0.0, float(amount)), 2)
+        if amount <= 0:
+            raise ValueError("特殊日金额要大于 0")
+        if amount > 1000000:
+            raise ValueError("特殊日金额不能超过 1000000")
+        rate_name = str(name or "特殊日").strip()[:20] or "特殊日"
+        conn = await self._connect()
+        try:
+            overlap = await self._special_rate_overlap(
+                conn, user_key, start, end, exclude_id=int(rate_id)
+            )
+            if overlap:
+                raise ValueError(
+                    f"日期和已有特殊日「{overlap['name']}」重叠了，"
+                    f"先把那一段删掉或改开"
+                )
+            cursor = await conn.execute(
+                "UPDATE special_rates SET name = ?, start_date = ?, end_date = ?,"
+                " mode = ?, amount = ?, note = ?"
+                " WHERE user_key = ? AND id = ?",
+                (
+                    rate_name,
+                    start,
+                    end,
+                    rate_mode,
+                    amount,
+                    str(note or "")[:80],
+                    user_key,
+                    int(rate_id),
+                ),
+            )
+            await conn.commit()
+            if not cursor.rowcount:
+                return None
+            return {
+                "id": int(rate_id),
+                "name": rate_name,
+                "start_date": start,
+                "end_date": end,
+                "mode": rate_mode,
+                "amount": amount,
+            }
+        finally:
+            await conn.close()
+
+    async def delete_special_rate(self, user_key: str, rate_id: int) -> bool:
+        conn = await self._connect()
+        try:
+            cursor = await conn.execute(
+                "DELETE FROM special_rates WHERE user_key = ? AND id = ?",
+                (user_key, int(rate_id)),
+            )
+            await conn.commit()
+            return bool(cursor.rowcount)
+        finally:
+            await conn.close()
+
+    # ------------------------------------------------------------------ #
     # 每月固定扣款（标签自定义：社保、水电、餐费、房租…）
     # ------------------------------------------------------------------ #
     async def add_deduction(
@@ -1309,7 +1540,7 @@ class ShiftStore:
     # 整库备份 / 导入
     # ------------------------------------------------------------------ #
     async def export_all(self) -> dict:
-        """把七张表导成一份 JSON，用于换机器、重装后恢复。"""
+        """把所有表导成一份 JSON，用于换机器、重装后恢复。"""
         conn = await self._connect()
         try:
             tables: dict[str, list[dict]] = {}
@@ -1359,7 +1590,7 @@ class ShiftStore:
                     row = {key: raw[key] for key in columns if key in raw}
                     if not row:
                         continue
-                    if table in {"punches", "fines", "deductions"}:
+                    if table in {"punches", "fines", "deductions", "special_rates"}:
                         row.pop("id", None)
                         if not replace and await _row_exists(conn, table, row):
                             continue
@@ -1391,6 +1622,7 @@ _DUMP_TABLES = (
     "deductions",
     "salary_records",
     "salary_payouts",
+    "special_rates",
 )
 
 _PUNCH_DEDUPE_COLUMNS = ("user_key", "day", "start", "end", "minutes")
@@ -1402,6 +1634,7 @@ _DEDUCTION_DEDUPE_COLUMNS = (
     "month",
     "repeat_monthly",
 )
+_SPECIAL_RATE_DEDUPE_COLUMNS = ("user_key", "start_date", "end_date")
 
 
 async def _row_exists(conn: aiosqlite.Connection, table: str, row: dict) -> bool:
@@ -1409,6 +1642,8 @@ async def _row_exists(conn: aiosqlite.Connection, table: str, row: dict) -> bool
         columns = _PUNCH_DEDUPE_COLUMNS
     elif table == "fines":
         columns = _FINE_DEDUPE_COLUMNS
+    elif table == "special_rates":
+        columns = _SPECIAL_RATE_DEDUPE_COLUMNS
     else:
         columns = _DEDUCTION_DEDUPE_COLUMNS
     if any(column not in row for column in columns):

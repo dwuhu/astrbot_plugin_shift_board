@@ -34,6 +34,7 @@ class Profile:
     monthly_salary: float = 0.0
     pay_mode: str = "hourly"
     overtime_rate: float = 1.5
+    overtime_enabled: bool = True
     standard_hours: float = 8.0
     absence_deduction: bool = False
     rest_day_as_overtime: bool = True
@@ -65,6 +66,7 @@ class Profile:
             monthly_salary=monthly,
             pay_mode=pay_mode,
             overtime_rate=overtime,
+            overtime_enabled=bool(self.overtime_enabled),
             standard_hours=standard_hours,
             absence_deduction=bool(self.absence_deduction),
             rest_day_as_overtime=bool(self.rest_day_as_overtime),
@@ -125,6 +127,13 @@ class DayStats:
     is_future: bool
     punches: list[Punch] = field(default_factory=list)
     live_minutes: int = 0
+    special_name: str = ""
+    special_mode: str = ""
+    special_amount: float = 0.0
+    special_hourly: float = 0.0
+    special_pay: float = 0.0
+    special_bonus: float = 0.0
+    special_planned_bonus: float = 0.0
 
     @property
     def status(self) -> str:
@@ -360,19 +369,117 @@ def shift_type_label(profile: Profile) -> str:
     return "夜班（跨天）" if end <= start else "白班"
 
 
+# 工厂两班倒的班次预设：白班 08:00-20:00，夜班 20:00-次日 08:00。
+SHIFT_PRESETS: dict[str, tuple[str, str]] = {
+    "day": ("08:00", "20:00"),
+    "night": ("20:00", "08:00"),
+}
+SHIFT_PRESET_NAMES = {
+    "白班": "day",
+    "早班": "day",
+    "白天": "day",
+    "日班": "day",
+    "day": "day",
+    "夜班": "night",
+    "晚班": "night",
+    "晚上": "night",
+    "两班倒": "night",
+    "night": "night",
+}
+
+
+def shift_preset(name: str) -> tuple[str, str] | None:
+    """把「白班 / 夜班」这类说法换成固定的上下班时间。"""
+    key = SHIFT_PRESET_NAMES.get(str(name or "").strip().lower())
+    return SHIFT_PRESETS.get(key) if key else None
+
+
+def shift_is_night(profile: Profile) -> bool:
+    profile = profile.normalized()
+    start = parse_hhmm(profile.shift_start, "09:00")
+    end = parse_hhmm(profile.shift_end, "18:00")
+    return end <= start
+
+
+def shift_range_label(start: str, end: str) -> str:
+    """班次的展示文案，夜班写成「20:00-次日08:00」，避免看成 12 小时倒着走。"""
+    start_text = str(start or "").strip()
+    end_text = str(end or "").strip()
+    if not start_text or not end_text:
+        return f"{start_text}-{end_text}".strip("-")
+    try:
+        crosses = parse_hhmm(end_text, "18:00") <= parse_hhmm(start_text, "09:00")
+    except (TypeError, ValueError):
+        crosses = False
+    return f"{start_text}-次日{end_text}" if crosses else f"{start_text}-{end_text}"
+
+
 def stage_label(stage: str) -> str:
     return "实习" if str(stage or "").lower() == "intern" else "正式"
 
 
-def _open_punch_minutes(punch: Punch, now: datetime) -> int:
-    """进行中的打卡从开始时间算到现在；跨天夜班自动按前一天处理。"""
-    try:
-        started = datetime.fromisoformat(f"{punch.day}T{punch.start}")
-    except ValueError:
-        return 0
-    if started > now:
-        started -= timedelta(days=1)
-    return max(0, min(24 * 60, int((now - started).total_seconds() // 60)))
+# --------------------------------------------------------------------------- #
+# 自定义壁纸：宽图（整月排班）默认用 1、3，竖图（今日考勤）默认用 2
+# --------------------------------------------------------------------------- #
+WALLPAPER_MODES = ("auto", "random", "fixed", "off")
+WALLPAPER_MODE_NAMES = {
+    "自动": "auto",
+    "auto": "auto",
+    "随机": "random",
+    "random": "random",
+    "固定": "fixed",
+    "fixed": "fixed",
+    "关闭": "off",
+    "不用": "off",
+    "off": "off",
+}
+WALLPAPER_WIDE_POOL = ("w1", "w3")
+WALLPAPER_TALL_POOL = ("w2",)
+
+
+def wallpaper_mode(name: str) -> str | None:
+    """把「自动 / 随机 / 固定 / 关闭」换成内部模式名。"""
+    return WALLPAPER_MODE_NAMES.get(str(name or "").strip().lower())
+
+
+def wallpaper_pick(
+    kind: str, setting: dict | None, available, rng=None
+) -> str:
+    """按图片方向与后台设置挑一张壁纸 id；空串表示这次不用壁纸。
+
+    kind="wide" 是整月排班图（横向七列），kind="tall" 是今日考勤这类窄图。
+    """
+    import random as _random
+
+    rng = rng or _random
+    ids = [str(item) for item in (available or []) if str(item)]
+    if not ids:
+        return ""
+    setting = setting if isinstance(setting, dict) else {}
+    mode = str(setting.get("mode") or "auto")
+    if mode not in WALLPAPER_MODES:
+        mode = "auto"
+    if mode == "off":
+        return ""
+    if mode == "fixed":
+        fixed = str(setting.get("fixed") or "")
+        if fixed in ids:
+            return fixed
+        mode = "auto"
+    if mode == "random":
+        return rng.choice(ids)
+    pool = [item for item in ids if item in (
+        WALLPAPER_WIDE_POOL if kind == "wide" else WALLPAPER_TALL_POOL
+    )]
+    return rng.choice(pool or ids)
+
+
+def wallpaper_label(wallpaper_id: str) -> str:
+    """壁纸 id 转人话：w1 → 壁纸 1，custom_xxx → 自定义壁纸。"""
+    text = str(wallpaper_id or "")
+    if text.startswith("w") and text[1:].isdigit():
+        return f"壁纸 {text[1:]}"
+    return "自定义壁纸"
 
 
 def _raw_punch_interval(
@@ -520,6 +627,79 @@ def _shift_window(day: str, start: str, end: str) -> tuple[datetime, datetime] |
     return start_dt, end_dt
 
 
+def billable_span(
+    day: str,
+    start: str,
+    end: str,
+    shift_start: str,
+    shift_end: str,
+    allow_overtime: bool = True,
+) -> tuple[str, str] | None:
+    """固定班次下这条打卡实际计薪的时间段。
+
+    早到从班次开始时间起算；加班开关关闭时，晚走也截到班次结束时间。
+    """
+    if not shift_start or not shift_end:
+        return start, end
+    window = _shift_window(day, shift_start, shift_end)
+    if window is None:
+        return start, end
+    shift_start_dt, shift_end_dt = window
+    try:
+        span_start = datetime.fromisoformat(f"{day}T{start}")
+        span_end = datetime.fromisoformat(f"{day}T{end}")
+    except ValueError:
+        return start, end
+    if span_end <= span_start:
+        span_end += timedelta(days=1)
+    if span_end <= shift_start_dt:
+        return None
+    new_start = max(span_start, shift_start_dt)
+    new_end = span_end if allow_overtime else min(span_end, shift_end_dt)
+    if new_end <= new_start:
+        return None
+    return new_start.strftime("%H:%M"), new_end.strftime("%H:%M")
+
+
+def billable_start(
+    day: str, start: str, end: str, shift_start: str, shift_end: str
+) -> str | None:
+    """固定班次下这条打卡从几点开始计入工时。
+
+    整段都在上班时间之前返回 None；早到返回班次开始时间；正常 / 迟到
+    返回原打卡时间。休息日没有班次，直接返回原时间。
+    """
+    span = billable_span(day, start, end, shift_start, shift_end)
+    return span[0] if span else None
+
+
+def _clamp_early_to_shift(
+    span: tuple[datetime, datetime, int, int] | None,
+    day: str,
+    start: str,
+    end: str,
+    allow_overtime: bool = True,
+) -> tuple[datetime, datetime, int, int] | None:
+    """固定班次：早到不计工时；加班开关关闭时晚走也截到下班时间。"""
+    if span is None or not start or not end:
+        return span
+    window = _shift_window(day, start, end)
+    if window is None:
+        return span
+    shift_start, shift_end = window
+    span_start, span_end, effective, deducted = span
+    if span_end <= shift_start:
+        return None
+    new_start = max(span_start, shift_start)
+    new_end = span_end if allow_overtime else min(span_end, shift_end)
+    if new_end <= new_start:
+        return None
+    early = int((shift_start - span_start).total_seconds() // 60) if span_start < shift_start else 0
+    late = int((span_end - shift_end).total_seconds() // 60) if span_end > shift_end else 0
+    trim = max(0, early) + (max(0, late) if not allow_overtime else 0)
+    return new_start, new_end, max(0, effective - trim), deducted
+
+
 def build_month_schedule(
     year: int,
     month: int,
@@ -585,6 +765,58 @@ def iter_days(start: date, end: date) -> list[date]:
 # --------------------------------------------------------------------------- #
 # 工时与工资
 # --------------------------------------------------------------------------- #
+def _normalized_special_rates(rates: list[dict] | None) -> list[dict]:
+    """把特殊日工资记录收敛成可安全计算的格式。
+
+    只保留日期合法、金额大于 0 的记录；日期按 ISO 字符串比较即可。
+    """
+    normalized: list[dict] = []
+    for index, raw in enumerate(rates or []):
+        if not isinstance(raw, dict):
+            continue
+        start = str(raw.get("start_date") or raw.get("start") or "").strip()
+        end = str(raw.get("end_date") or raw.get("end") or start).strip()
+        if not start or not end:
+            continue
+        try:
+            start_date = date.fromisoformat(start)
+            end_date = date.fromisoformat(end)
+        except ValueError:
+            continue
+        if start_date > end_date:
+            start_date, end_date = end_date, start_date
+        mode = str(raw.get("mode") or "day").strip().lower()
+        if mode not in {"day", "hour"}:
+            mode = "day"
+        try:
+            amount = float(raw.get("amount") or 0.0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        if amount <= 0:
+            continue
+        normalized.append(
+            {
+                "id": int(raw.get("id") or index),
+                "name": str(raw.get("name") or "特殊日").strip()[:20] or "特殊日",
+                "start": start_date.isoformat(),
+                "end": end_date.isoformat(),
+                "mode": mode,
+                "amount": amount,
+            }
+        )
+    return normalized
+
+
+def _special_rate_for(day: str, rates: list[dict]) -> dict | None:
+    """取某一天命中的特殊日工资；重叠时后添加的优先。"""
+    matched: dict | None = None
+    for item in rates:
+        if item["start"] <= day <= item["end"]:
+            if matched is None or item["id"] >= matched["id"]:
+                matched = item
+    return matched
+
+
 def summarize(
     slots: list[DaySlot],
     punches: list[Punch],
@@ -595,6 +827,7 @@ def summarize(
     month_complete: bool = False,
     fine_total: float = 0.0,
     deductions: list[dict] | None = None,
+    special_rates: list[dict] | None = None,
 ) -> dict:
     """把排班和打卡揉成一份可直接展示的统计。
 
@@ -622,9 +855,31 @@ def summarize(
         is_today = current == today
         is_future = current > today
         day_punches = grouped.get(slot.day, [])
+        fixed_work_day = bool(
+            slot.kind == "work"
+            and slot.start
+            and slot.end
+            and not (first_punch_day and slot.day < first_punch_day)
+        )
         pairs = [
             (punch, punch_interval(punch, now)) for punch in day_punches
         ]
+        if fixed_work_day:
+            # 固定班次只从上班时间开始算，早到不计工时；
+            # 加班开关打开时晚走算加班，关闭时超过下班时间的部分也不计。
+            pairs = [
+                (
+                    punch,
+                    _clamp_early_to_shift(
+                        span,
+                        slot.day,
+                        slot.start,
+                        slot.end,
+                        bool(profile.overtime_enabled),
+                    ),
+                )
+                for punch, span in pairs
+            ]
         spans = [span for _, span in pairs if span is not None]
         closed_spans = [
             span for punch, span in pairs if span is not None and not punch.is_open
@@ -641,10 +896,14 @@ def summarize(
         if effective_kind == "work":
             base = min(planned, standard_minutes)
             normal = min(actual, base)
-            overtime = max(0, actual - base)
+            overtime = max(0, actual - base) if profile.overtime_enabled else 0
         elif effective_kind == "rest":
             normal = 0
-            overtime = actual if profile.rest_day_as_overtime else 0
+            overtime = (
+                actual
+                if (profile.rest_day_as_overtime and profile.overtime_enabled)
+                else 0
+            )
         else:
             normal = 0
             overtime = 0
@@ -712,11 +971,28 @@ def summarize(
     today_open_start = next(
         (p.start for s in today_stats for p in s.punches if p.is_open), ""
     )
+    today_open_pay_start = next(
+        (
+            s.start
+            for s in today_stats
+            if s.start and any(p.is_open for p in s.punches)
+        ),
+        today_open_start,
+    )
+    today_open_pay_end = next(
+        (
+            s.end
+            for s in today_stats
+            if s.end
+            and not profile.overtime_enabled
+            and any(p.is_open for p in s.punches)
+        ),
+        "",
+    )
     today_open_minutes = sum(
-        max(0, _open_punch_minutes(p, now))
-        for s in today_stats
-        for p in s.punches
-        if p.is_open
+        max(0, int(stat.live_minutes or 0))
+        for stat in today_stats
+        if any(punch.is_open for punch in stat.punches)
     )
     # 上班过程中还剩多久下班：按当前查看/正在计时的那个工作日班次结束时间算；
     # 夜班结束时间在次日，跨午夜时也能继续倒计时。
@@ -738,8 +1014,9 @@ def summarize(
             shift_start, shift_end = window
             has_open = bool(open_punch and open_punch.day == active_shift.day)
             if now <= shift_end and (now >= shift_start or has_open):
+                count_from = max(now, shift_start)
                 today_remaining_minutes = max(
-                    0, int((shift_end - now).total_seconds() // 60)
+                    0, int((shift_end - count_from).total_seconds() // 60)
                 )
                 today_end_label = shift_end.strftime("%H:%M")
 
@@ -757,7 +1034,8 @@ def summarize(
     monthly_daily = profile.monthly_salary / contract_work_days if monthly_mode else 0.0
     normal_pay = normal_total / 60 * rate
     overtime_pay = overtime_total / 60 * rate * overtime_rate
-    absence_deduction = (absence_minutes / 60 * rate) if profile.absence_deduction else 0.0
+    # 时薪制缺勤当天本来就没有工时，不能再扣一遍；缺勤扣款只对月薪制生效
+    absence_deduction = 0.0
     if monthly_mode:
         # 应发月薪按实际在职工作日比例折算，未上班 / 请假不白拿工资
         normal_pay = profile.monthly_salary * work_days / contract_work_days
@@ -765,6 +1043,107 @@ def summarize(
             absence_deduction = (
                 profile.monthly_salary / contract_work_days * absence_days
             )
+
+    # 特殊日工资：国庆这类日子按自定义日薪 / 时薪算，只补「比原工资多出来的部分」，
+    # 这样不会把原有加班、月薪和罚款扣款重复算一遍。
+    special_earned_bonus = 0.0
+    special_planned_bonus_total = 0.0
+    special_rest_bonus = 0.0
+    special_days = 0
+    special_defs = _normalized_special_rates(special_rates)
+    for day in day_stats:
+        special = _special_rate_for(day.day, special_defs)
+        if special is None or day.kind not in {"work", "rest"}:
+            continue
+        special_days += 1
+        day.special_name = special["name"]
+        day.special_mode = special["mode"]
+        day.special_amount = special["amount"]
+        # 日薪按这一天的标准班次折算成小时价；时薪则直接就是每小时多少钱。
+        base_minutes = (
+            standard_minutes
+            if day.kind == "rest"
+            else min(day.planned_minutes, standard_minutes)
+        )
+        if base_minutes <= 0:
+            base_minutes = standard_minutes or day.planned_minutes or 60
+        day.special_hourly = (
+            special["amount"] / (base_minutes / 60)
+            if special["mode"] == "day"
+            else special["amount"]
+        )
+        live_actual = day.actual_minutes + day.live_minutes
+        if live_actual <= 0:
+            # 还没上班的日子只算「如果按计划上满，能多拿多少」，给全月预计用。
+            if day.kind == "work":
+                planned_base = min(day.planned_minutes, standard_minutes) or standard_minutes
+                if special["mode"] == "day":
+                    planned_special = special["amount"]
+                else:
+                    planned_special = planned_base / 60 * special["amount"]
+                planned_normal = (
+                    monthly_daily
+                    if monthly_mode
+                    else planned_base / 60 * rate
+                )
+                day.special_planned_bonus = round(
+                    max(0.0, planned_special - planned_normal), 2
+                )
+                special_planned_bonus_total += day.special_planned_bonus
+            continue
+        normal_minutes = min(live_actual, base_minutes)
+        over_minutes = max(0, live_actual - base_minutes)
+        if special["mode"] == "day":
+            special_pay = (
+                special["amount"] * normal_minutes / base_minutes
+                + special["amount"] * over_minutes / base_minutes * overtime_rate
+            )
+        else:
+            special_pay = (
+                normal_minutes / 60 * special["amount"]
+                + over_minutes / 60 * special["amount"] * overtime_rate
+            )
+        # 原来这天本来能拿多少（时薪按实际工时，月薪按一天日薪 + 加班）。
+        if monthly_mode:
+            normal_day_pay = (
+                (monthly_daily if day.kind == "work" else 0.0)
+                + over_minutes / 60 * rate * overtime_rate
+            )
+        else:
+            normal_day_pay = (
+                normal_minutes / 60 * rate
+                + over_minutes / 60 * rate * overtime_rate
+            )
+        day.special_pay = round(special_pay, 2)
+        day.special_bonus = round(max(0.0, special_pay - normal_day_pay), 2)
+        special_earned_bonus += day.special_bonus
+        if day.kind == "rest":
+            special_rest_bonus += day.special_bonus
+        if day.kind == "work":
+            planned_base = min(day.planned_minutes, standard_minutes) or standard_minutes
+            if special["mode"] == "day":
+                planned_special = special["amount"]
+            else:
+                planned_special = planned_base / 60 * special["amount"]
+            planned_normal = monthly_daily if monthly_mode else planned_base / 60 * rate
+            day.special_planned_bonus = round(
+                max(0.0, planned_special - planned_normal), 2
+            )
+            special_planned_bonus_total += day.special_planned_bonus
+
+    # 月薪制全月应发要含「还没到的那几天」的特殊日加成；时薪制只认实际打卡。
+    if monthly_mode:
+        special_total_bonus = 0.0
+        for day in day_stats:
+            if not day.special_name:
+                continue
+            if day.actual_minutes + day.live_minutes > 0:
+                special_total_bonus += day.special_bonus
+            elif day.kind == "work":
+                special_total_bonus += day.special_planned_bonus
+    else:
+        special_total_bonus = special_earned_bonus
+    special_projected_bonus = special_planned_bonus_total + special_rest_bonus
 
     # 「今年实际收入」不是按全月预测，而是按已经发生的打卡逐天累计：
     # 月薪按每个实际出勤日加一天日薪，时薪按实际工时加钱；进行中的打卡也实时计入。
@@ -783,6 +1162,7 @@ def summarize(
             earned_pay += over_minutes / 60 * rate * overtime_rate
         elif day.kind == "rest" and live_actual > 0 and profile.rest_day_as_overtime:
             earned_pay += live_actual / 60 * rate * overtime_rate
+    earned_pay += special_earned_bonus
     fine_amount = max(0.0, float(fine_total or 0.0))
     deduction_items = [
         {
@@ -797,7 +1177,7 @@ def summarize(
     deduction_total = round(
         sum(item["amount"] for item in deduction_items), 2
     )
-    gross_pay = normal_pay + overtime_pay - absence_deduction
+    gross_pay = normal_pay + overtime_pay - absence_deduction + special_total_bonus
     pay_before_deductions = gross_pay - fine_amount
     total_pay = pay_before_deductions - deduction_total
 
@@ -810,6 +1190,7 @@ def summarize(
         projected_pay = planned_total / 60 * rate + overtime_total / 60 * rate * (
             overtime_rate - 1
         )
+    projected_pay += special_projected_bonus
     if profile.absence_deduction and not month_complete:
         projected_pay -= absence_deduction
     projected_pay -= fine_amount
@@ -856,11 +1237,17 @@ def summarize(
         "net_pay": round(total_pay, 2),
         "earned_pay": round(earned_pay, 2),
         "earned_net": round(earned_pay - fine_amount - deduction_total, 2),
+        "special_bonus_total": round(special_total_bonus, 2),
+        "special_bonus_earned": round(special_earned_bonus, 2),
+        "special_bonus_projected": round(special_projected_bonus, 2),
+        "special_days": special_days,
         "paid_days": paid_days,
         "stage": profile.employment_stage,
         "stage_label": stage_label(profile.employment_stage),
         "today_minutes": today_minutes,
         "today_open_start": today_open_start,
+        "today_open_pay_start": today_open_pay_start,
+        "today_open_pay_end": today_open_pay_end,
         "today_open_minutes": today_open_minutes,
         "today_remaining_minutes": today_remaining_minutes,
         "today_end_label": today_end_label,

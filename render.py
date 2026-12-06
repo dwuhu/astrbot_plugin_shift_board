@@ -12,6 +12,7 @@ from .planner import (
     human_minutes,
     month_bounds,
     month_label,
+    shift_range_label,
     shift_type_label,
 )
 
@@ -47,8 +48,11 @@ def help_text() -> str:
         "/排班 罚款 200 迟到　　记一笔罚款，从实发里扣\n"
         "/排班 罚款 清除　　　　清空本月罚款\n"
         "/排班 时间 09:00 18:00 [休60]\n"
+        "/排班 班次 白班|夜班　　一键切班次（白班 8-20、夜班 20-次日8）\n"
         "/排班 偏好 周末|均匀　　休息日是否贴近周末\n"
         "/排班 图 [YYYY-MM]　　月历图：天气、问候、今日进度灯带\n"
+        "/排班 壁纸 自动|随机|关闭　出图垫壁纸，横竖各自挑图\n"
+        "/排班 壁纸 排班图|考勤图|帮助图 开|关　三张图各自开关\n"
         "\n"
         "【打卡】\n"
         "/打卡 上班　　/打卡 下班　　/打卡 状态\n"
@@ -67,12 +71,18 @@ def help_text() -> str:
         "/工薪 本月 [YYYY-MM]　　工资明细（含固定扣款）\n"
         "/工薪 预测　　　　　　按排班预测全月到手\n"
         "/工薪 日薪　　　　　　一天多少钱\n"
+        "后台「特殊日工资」　　　国庆等日期按天 / 时薪单独算\n"
+        "后台「允许加班」　　　　超出下班点算不算加班，单独开关\n"
+        "对 AI 说「今天加班」　　　自动开启允许加班，20:00 后算加班\n"
         "\n"
         "【每月扣款】\n"
         "/扣款 添加 房租 1500 每月　　标签自己起，每月自动扣\n"
         "/扣款 添加 水电费 120 本月　　只扣这个月\n"
         "/扣款 查看 [YYYY-MM]　　扣款明细 + 扣款后到手\n"
         "/扣款 删除 3 或 房租　　按编号或标签删\n"
+        "\n"
+        "【注销】\n"
+        "/注销 确认　　　　　清空并删除我的全部记录\n"
         "\n"
         "【提醒】\n"
         "/提醒 状态　　　　　　看当前提醒设置\n"
@@ -119,8 +129,14 @@ _HELP_GROUPS = [
             ("/排班 请假 10月1号到10月21号", "未上班 / 请假，不计薪"),
             ("/排班 请假 恢复 <日期>", "恢复为正常工作日"),
             ("/排班 时间 09:00 18:00 60", "改班次和每班扣休"),
+            ("/排班 班次 白班 / 夜班", "一键切白班 8-20、夜班 20-次日 8"),
+            ("后台 · 班次按钮", "白班 / 夜班 / 自定义，手动选"),
             ("/排班 罚款 200 迟到", "记罚款，从实发里扣"),
-            ("/排班 图 [YYYY-MM]", "月历图：天气、问候、今日进度灯带"),
+            ("/排班 图 [YYYY-MM]", "月历图：天气、降雨提示、今日灯带"),
+            ("/排班 壁纸 自动 / 随机 / 关闭", "出图垫动漫壁纸，横竖各自挑图"),
+            ("/排班 壁纸 排班图|考勤图|帮助图 开/关", "三张图各自开关，互不影响"),
+            ("后台 · 出图壁纸", "自动 / 随机 / 关闭，或点一张固定"),
+            ("后台 · 壁纸压暗", "滑杆调深浅，卡片跟着半透明"),
         ],
     ),
     (
@@ -155,6 +171,9 @@ _HELP_GROUPS = [
             ("/工薪 本月 [YYYY-MM]", "正常 + 加班 − 缺勤 − 罚款 − 扣款"),
             ("/工薪 预测", "干满全月预计到手"),
             ("/工薪 日薪", "一天多少钱"),
+            ("后台 · 特殊日工资", "国庆按天 / 时薪算"),
+            ("后台 · 允许加班", "超过下班点才算加班"),
+            ("AI · 今天加班", "自动开启允许加班"),
         ],
     ),
     (
@@ -193,13 +212,24 @@ _HELP_GROUPS = [
         "PAYDAY",
         "#22d3ee",
         [
-            ("/今日考勤", "今日工时、天气问候、状态与今日已得"),
+            ("/今日考勤", "今日工时、天气降雨、状态与今日已得"),
             ("/发薪 查看", "应发、已到账、未发合计"),
             ("/发薪 月底", "当月工资当月最后一天发"),
             ("/发薪 次月 15", "压一月，次月 15 号发"),
             ("/发薪 提醒 开 / 17:30", "发薪日到点提醒到账"),
             ("/发薪 到账 2026-10 5000", "登记某月工资已到账"),
             ("/发薪 撤销 2026-10", "撤销到账登记"),
+        ],
+    ),
+    (
+        "🧹",
+        "注销",
+        "RESET",
+        "#f87171",
+        [
+            ("/注销 确认", "清空并删除我的全部记录"),
+            ("AI 说「注销」", "AI 先说明后果，回复「确认注销」才删"),
+            ("后台「注销」按钮", "页面底部数据区，二次确认"),
         ],
     ),
 ]
@@ -227,6 +257,7 @@ _AI_TOOL_NAMES = [
     "shift_get_payroll",
     "shift_set_payroll",
     "shift_mark_salary_paid",
+    "shift_delete_account",
 ]
 
 _HELP_HTML = """
@@ -234,18 +265,32 @@ _HELP_HTML = """
 <html>
 <head><meta charset="utf-8" />
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&display=swap');
   * { box-sizing: border-box; }
+  html {
+    background:
+      {{ wall_bg }}radial-gradient(circle at 8% 4%, rgba(56,189,248,.26), transparent 38%),
+      radial-gradient(circle at 92% 2%, rgba(244,114,182,.2), transparent 36%),
+      radial-gradient(circle at 72% 98%, rgba(250,204,21,.14), transparent 42%),
+      linear-gradient(160deg, #050a15 0%, #091120 52%, #0c1626 100%);
+  }
   body {
     max-width: 960px; margin: 0 auto; padding: 26px 20px 30px;
-    font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
-    color: #f3f7ff; font-weight: 500; -webkit-font-smoothing: antialiased;
+    font-family: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    color: #f3f7ff; font-weight: 500; font-synthesis: none;
+    -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+    text-rendering: geometricPrecision;
     background:
       radial-gradient(circle at 8% 4%, rgba(56,189,248,.26), transparent 38%),
       radial-gradient(circle at 92% 2%, rgba(244,114,182,.2), transparent 36%),
       radial-gradient(circle at 72% 98%, rgba(250,204,21,.14), transparent 42%),
       linear-gradient(160deg, #050a15 0%, #091120 52%, #0c1626 100%);
   }
+  body.has-wall { background: transparent; max-width: 1040px; padding: 30px 34px 34px; }
+  body.has-wall .shell {
+    background: linear-gradient(145deg, rgba(12,22,38,.56), rgba(6,12,22,.64));
+    box-shadow: 0 22px 58px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.16);
+  }
+  body.has-wall .card { background: linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.09)); }
   .shell {
     position: relative; overflow: hidden;
     border-radius: 28px; padding: 28px 30px 24px;
@@ -267,7 +312,7 @@ _HELP_HTML = """
     background: linear-gradient(135deg, rgba(56,189,248,.14), rgba(167,139,250,.18));
     border: 1px solid rgba(255,255,255,.18); font-size: 12px; color: #cdd9f0;
   }
-  .stamp strong { display: block; font-size: 22px; color: #facc15; letter-spacing: .04em; }
+  .stamp strong { display: block; font-size: 22px; color: #facc15; letter-spacing: .04em; font-family: "Bahnschrift SemiBold", "Bahnschrift", "Noto Sans SC", sans-serif; font-variant-numeric: tabular-nums; }
   .meta { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 16px; }
   .badge {
     padding: 7px 12px; border-radius: 999px; font-size: 12px; color: #d7e3fb;
@@ -338,7 +383,7 @@ _HELP_HTML = """
   }
 </style>
 </head>
-<body>
+<body class="{{ wall_class }}">
   <div class="shell">
     <header>
       <div>
@@ -373,8 +418,8 @@ _HELP_HTML = """
 """
 
 
-def help_html() -> str:
-    """帮助卡片 HTML：功能模块 + 22 个 AI 工具。"""
+def help_html(wallpaper: str = "", wall_dim: float = 0.55) -> str:
+    """帮助卡片 HTML：功能模块 + 23 个 AI 工具。"""
     cards = []
     for icon, title, tag, accent, rows in _HELP_GROUPS:
         body = "".join(
@@ -398,7 +443,12 @@ def help_html() -> str:
         '<span class="desc">AI 读数据不会改库；写排班、工资、发薪规则、到账登记、提醒、罚款、扣款和打卡才需要用户明确说明。'
         "删除打卡默认关闭；扣款金额与标签由用户决定，AI 不会自己编数字。</span></div></section>"
     )
-    return _HELP_HTML.replace("<!--CARDS-->", "".join(cards)).replace("<!--AI-->", ai)
+    return (
+        _HELP_HTML.replace("<!--CARDS-->", "".join(cards))
+        .replace("<!--AI-->", ai)
+        .replace("{{ wall_bg }}", wall_layers(wallpaper, wall_dim))
+        .replace("{{ wall_class }}", wall_class(wallpaper))
+    )
 
 
 def header_text(user_nickname: str, profile: Profile) -> str:
@@ -410,9 +460,10 @@ def header_text(user_nickname: str, profile: Profile) -> str:
         pay_text = f"{stage} · 时薪 {_money(profile.hourly_rate)}/h · 加班 ×{profile.overtime_rate:g}"
     return (
         f"🗓 排班工坊 · {user_nickname}\n"
-        f"月休 {profile.rest_mode} 天 · 班次 {profile.shift_start}-{profile.shift_end}"
+        f"月休 {profile.rest_mode} 天 · 班次 {shift_range_label(profile.shift_start, profile.shift_end)}"
         f"（{shift_type_label(profile)}）"
-        f" · 休 {profile.break_minutes} 分 · {weekend}\n"
+        + (f" · 休 {profile.break_minutes} 分" if profile.break_minutes else "")
+        + f" · {weekend}\n"
         + pay_text
     )
 
@@ -495,7 +546,7 @@ def day_line(day: dict) -> str:
     elif day["kind"] == "prejob":
         plan = f"{current.month:02d}/{current.day:02d} {weekday} 未上班"
     else:
-        plan = f"{current.month:02d}/{current.day:02d} {weekday} {day['start']}-{day['end']}"
+        plan = f"{current.month:02d}/{current.day:02d} {weekday} {shift_range_label(day['start'], day['end'])}"
     icon = STATUS_ICON.get(day["status"], "·")
     actual = human_minutes(day["actual_minutes"]) if day["actual_minutes"] else "—"
     planned = human_minutes(day["planned_minutes"]) if day["planned_minutes"] else "—"
@@ -569,7 +620,7 @@ def remind_text(
         greeting = "🌙 晚上好" if hour >= 18 or hour < 5 else "🌤 早安"
         default_lines = [
             f"{greeting}，{nickname}",
-            f"今天 {start}-{end}，大概 {human_minutes(minutes)}。",
+            f"今天 {shift_range_label(start, end)}，大概 {human_minutes(minutes)}。",
             f"距离上班还有 {before} 分钟，不用赶，先吃点东西，路上慢一点。",
             "到了发「/打卡 上班」，我帮你把今天记上。",
         ]
@@ -578,7 +629,7 @@ def remind_text(
     else:
         default_lines = [
             f"🌇 快收工啦，{nickname}",
-            f"{day_text} 班次 {start}-{end}，还有 {before} 分钟下班（{end}）。",
+            f"{day_text} 班次 {shift_range_label(start, end)}，还有 {before} 分钟下班（{end}）。",
             f"你 {open_at or start} 的上班卡还在计时，走之前记得「/打卡 下班」。"
             if punch_state == "open"
             else "今天还没有完整的打卡记录，记得「/打卡 下班」或补录一次。",
@@ -741,9 +792,23 @@ def status_text(
         else ""
     )
     if open_punch:
+        pay_start = str(open_punch.get("pay_start") or "")
+        pay_end = str(open_punch.get("pay_end") or "")
+        start_note = (
+            f"按 {pay_start} 起算"
+            if pay_start and pay_start != open_punch["start"]
+            else ""
+        )
+        end_note = (
+            f"{pay_end} 后不计"
+            if pay_end and pay_end != open_punch.get("end")
+            else ""
+        )
+        pay_note = " · ".join(item for item in (start_note, end_note) if item)
+        pay_note = f" · {pay_note}" if pay_note else ""
         return (
             f"🟢 {user_nickname} 正在上班中\n"
-            f"上班打卡 {open_punch['start']} · 本段已计时 "
+            f"上班打卡 {open_punch['start']}{pay_note} · 本段已计时 "
             f"{open_punch['elapsed_minutes'] // 60}小时{open_punch['elapsed_minutes'] % 60:02d}分\n"
             f"🕒 {clock}今天已上 {human_minutes(today_minutes)}{remain}"
         )
@@ -760,34 +825,74 @@ def status_text(
     return "\n".join(lines)
 
 
-def punch_result_text(action: str, punch: dict, user_nickname: str) -> str:
+def punch_result_text(
+    action: str, punch: dict, user_nickname: str, pay_start: str = "", pay_end: str = ""
+) -> str:
     if action == "in":
         return f"🟢 {user_nickname} 上班打卡成功 · {punch['start']}\n下班后发送「/打卡 下班」。"
+    start_note = (
+        f"按 {pay_start} 起算"
+        if pay_start and pay_start != punch.get("start")
+        else ""
+    )
+    end_note = (
+        f"{pay_end} 后不计"
+        if pay_end and pay_end != punch.get("end")
+        else ""
+    )
+    pay_note = " · ".join(item for item in (start_note, end_note) if item)
+    pay_note = f" · {pay_note}" if pay_note else ""
     return (
-        f"🔵 {user_nickname} 下班打卡成功 · {punch['start']}-{punch['end']}"
-        f" · 本段 {human_minutes(punch['minutes'])}"
+        f"🔵 {user_nickname} 下班打卡成功 · {shift_range_label(punch['start'], punch['end'])}"
+        f"{pay_note} · 本段 {human_minutes(punch['minutes'])}"
     )
 
 
 # --------------------------------------------------------------------------- #
 # t2i 月历
 # --------------------------------------------------------------------------- #
+def _clamp_dim(value) -> float:
+    """壁纸压暗系数：0.2–0.85，默认 0.55。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.55
+    return max(0.2, min(0.85, num))
+
+
+def wall_layers(wallpaper: str, veil: float = 0.55) -> str:
+    """壁纸变成 body 背景的第一层：图片 + 一层压暗，保证文字读得清。"""
+    uri = str(wallpaper or "").strip()
+    if not uri:
+        return ""
+    veil = max(0.0, min(0.9, float(veil)))
+    return (
+        f"linear-gradient(rgba(3,8,16,{veil:.2f}), rgba(3,8,16,{min(0.9, veil + .10):.2f})), "
+        f'url("{uri}") center/cover no-repeat, '
+    )
+
+
+def wall_class(wallpaper: str) -> str:
+    return "has-wall" if str(wallpaper or "").strip() else ""
+
+
 _MONTH_HTML = """
 <!doctype html>
 <html>
 <head><meta charset="utf-8" />
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&display=swap');
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 30px 32px;
-    font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-family: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
     background:
-      radial-gradient(circle at 12% 8%, rgba(125,211,252,.24), transparent 42%),
+      {{ wall_bg }}radial-gradient(circle at 12% 8%, rgba(125,211,252,.24), transparent 42%),
       radial-gradient(circle at 88% 6%, rgba(240,171,252,.2), transparent 40%),
       radial-gradient(circle at 70% 96%, rgba(250,204,21,.14), transparent 46%),
       linear-gradient(160deg, #050b16 0%, #091120 52%, #0b1526 100%);
-    color: #f3f7ff; font-weight: 500; -webkit-font-smoothing: antialiased;
+    color: #f3f7ff; font-weight: 500; font-synthesis: none;
+    -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+    text-rendering: geometricPrecision;
   }
   .card {
     background: linear-gradient(145deg, rgba(16,28,45,.94), rgba(7,14,26,.96));
@@ -797,6 +902,12 @@ _MONTH_HTML = """
     box-shadow: 0 24px 66px rgba(0,0,0,.52), inset 0 1px 0 rgba(255,255,255,.1);
     backdrop-filter: blur(18px);
   }
+  body.has-wall .card {
+    background: linear-gradient(145deg, rgba(11,22,38,.54), rgba(5,11,20,.64));
+    border-color: rgba(190,215,255,.28);
+    box-shadow: 0 22px 58px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.16);
+  }
+  body.has-wall { padding: 40px 42px; }
   header { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; }
   .kicker { font-size: 12px; letter-spacing: .26em; color: #7dd3fc; font-weight: 800; }
   h1 { margin: 7px 0 5px; font-size: 34px; letter-spacing: .02em; font-weight: 900; color: #fff; }
@@ -811,6 +922,7 @@ _MONTH_HTML = """
   .wx .i { font-size: 22px; line-height: 1; }
   .wx .t { font-size: 19px; font-weight: 900; color: #fff; line-height: 1; }
   .wx .d { font-size: 11px; color: #d3e3f6; font-weight: 700; }
+  .wx-rain { font-size: 12px; color: #b5ddff; font-weight: 800; letter-spacing: .01em; }
   .mode {
     padding: 8px 16px; border-radius: 999px; font-size: 14px; font-weight: 700;
     color: #e7f2ff;
@@ -832,8 +944,8 @@ _MONTH_HTML = """
     border: 1px solid rgba(170,205,255,.16);
   }
   .metric span { display: block; font-size: 12px; color: #b9cae0; letter-spacing: .06em; font-weight: 700; }
-  .metric strong { font-size: 25px; font-weight: 900; color: #fff; }
-  .metric.money strong { color: #ffe066; font-size: 22px; }
+  .metric strong { font-size: 25px; font-weight: 900; color: #fff; font-family: "Bahnschrift SemiBold", "Bahnschrift", "Noto Sans SC", sans-serif; font-variant-numeric: tabular-nums; }
+  .metric.money strong { color: #ffe066; font-size: 22px; font-family: "Bahnschrift SemiBold", "Bahnschrift", "Noto Sans SC", sans-serif; }
   .grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 9px; }
   .wd { text-align: center; font-size: 13px; color: #a9bdd6; padding: 4px 0 2px; font-weight: 700; }
   .cell {
@@ -842,7 +954,7 @@ _MONTH_HTML = """
     border: 1px solid rgba(180,210,255,.14);
     box-shadow: inset 0 1px 0 rgba(255,255,255,.06);
   }
-  .cell .num { font-size: 18px; font-weight: 900; color: #fff; line-height: 1.2; }
+  .cell .num { font-size: 18px; font-weight: 900; color: #fff; line-height: 1.2; font-family: "Bahnschrift SemiBold", "Bahnschrift", "Noto Sans SC", sans-serif; font-variant-numeric: tabular-nums; }
   .cell .tag { margin-top: 5px; font-size: 12px; font-weight: 600; color: #c6d5e8; line-height: 1.35; }
   .cell.work { background: rgba(56,189,248,.17); border-color: rgba(56,189,248,.42); }
   .cell.rest { background: rgba(148,163,184,.09); border-color: rgba(168,184,205,.24); }
@@ -879,18 +991,19 @@ _MONTH_HTML = """
   footer { margin-top: 20px; font-size: 13px; color: #b2c3d8; display: flex; justify-content: space-between; font-weight: 600; }
 </style>
 </head>
-<body>
+<body class="{{ wall_class }}">
   <div class="card">
     <header>
       <div>
         <div class="kicker">SHIFT BOARD / WORKHOURS</div>
         <h1>{{ month_label }}</h1>
-        <div class="who">{{ nickname }} · {{ shift }} · 休 {{ break_minutes }} 分</div>
+        <div class="who">{{ nickname }} · {{ shift }}{{ break_text }}</div>
       </div>
       <div class="side">
         {% if weather_icon and weather_temp %}
         <div class="wx"><span class="i">{{ weather_icon }}</span><span class="t">{{ weather_temp }}</span><span class="d">{{ weather_desc }}</span></div>
         {% endif %}
+        {% if weather_rain %}<div class="wx-rain">{{ weather_rain }}</div>{% endif %}
         <div class="mode">月休 {{ rest_mode }} 天</div>
       </div>
     </header>
@@ -933,6 +1046,8 @@ def month_html(
     summary: dict,
     weather: dict | None = None,
     greeting: str = "",
+    wallpaper: str = "",
+    wall_dim: float = 0.62,
 ) -> str:
     first, last = month_bounds(month)
     leading = ["" for _ in range(first.weekday())]
@@ -953,16 +1068,16 @@ def month_html(
             tag = "未上班"
         elif working:
             cls = "work live"
-            tag = f"{day['start']}-{day['end']} · 上班中"
+            tag = f"{shift_range_label(day['start'], day['end'])} · 上班中"
         elif status == "done":
             cls = "work done"
-            tag = f"{day['start']}-{day['end']} · {human_minutes(day['actual_minutes'])}"
+            tag = f"{shift_range_label(day['start'], day['end'])} · {human_minutes(day['actual_minutes'])}"
         elif status == "absent":
             cls = "work absent"
             tag = "缺勤"
         else:
             cls = "work"
-            tag = f"{day['start']}-{day['end']} · {human_minutes(day['planned_minutes'])}"
+            tag = f"{shift_range_label(day['start'], day['end'])} · {human_minutes(day['planned_minutes'])}"
         is_today = day["day"] == date.today().isoformat()
         planned = int(day.get("planned_minutes") or 0)
         worked = int(day.get("actual_minutes") or 0) + int(day.get("live_minutes") or 0)
@@ -970,7 +1085,7 @@ def month_html(
             min(100, max(0, round(worked * 100 / planned))) if planned > 0 else 0
         )
         if working and planned > 0:
-            tag = f"{day['start']}-{day['end']} · 上班中 {progress}%"
+            tag = f"{shift_range_label(day['start'], day['end'])} · 上班中 {progress}%"
         days.append(
             {
                 "day": int(day["day"][-2:]),
@@ -986,8 +1101,9 @@ def month_html(
         {
             "month_label": month_label(month),
             "nickname": user_nickname,
-            "shift": f"{profile.shift_start}-{profile.shift_end}",
+            "shift": f"{shift_range_label(profile.shift_start, profile.shift_end)} · {shift_type_label(profile)}",
             "break_minutes": profile.break_minutes,
+            "break_text": f" · 休 {profile.break_minutes} 分" if profile.break_minutes else "",
             "rest_mode": profile.rest_mode,
             "actual_hours": f"{summary['actual_hours']:.1f}",
             "planned_hours": f"{summary['planned_hours']:.1f}",
@@ -1003,7 +1119,10 @@ def month_html(
             "weather_icon": escape(str(weather.get("icon") or "")),
             "weather_temp": escape(str(weather.get("temp") or "")),
             "weather_desc": escape(str(weather.get("desc") or "")),
+            "weather_rain": escape(str(weather.get("rain") or "")),
             "greeting": escape(str(greeting or "")),
+            "wall_bg": wall_layers(wallpaper, wall_dim),
+            "wall_class": wall_class(wallpaper),
         }
     )
 
@@ -1034,6 +1153,7 @@ def payroll_center_text(payroll: dict, nickname: str) -> str:
         ),
     ]
     next_item = payroll.get("next")
+    overdue_item = payroll.get("next_overdue")
     if next_item:
         days = int(next_item.get("days_left", 0))
         when = (
@@ -1045,6 +1165,20 @@ def payroll_center_text(payroll: dict, nickname: str) -> str:
             f"⏳ 下一笔：{next_item.get('month_label', '')}工资 "
             f"{_money(next_item.get('unpaid', 0))} · "
             f"{next_item.get('payday_label', '')}发（{when}）"
+        )
+        if overdue_item:
+            over_days = int(overdue_item.get("days_left", 0))
+            over_when = "今天到期" if over_days == 0 else f"已逾期 {-over_days} 天"
+            lines.append(
+                f"⚠️ 另有欠发：{overdue_item.get('month_label', '')}工资 "
+                f"{_money(overdue_item.get('unpaid', 0))} · {over_when}"
+            )
+    elif overdue_item:
+        over_days = int(overdue_item.get("days_left", 0))
+        over_when = "今天到期" if over_days == 0 else f"已逾期 {-over_days} 天"
+        lines.append(
+            f"⚠️ 最早欠发：{overdue_item.get('month_label', '')}工资 "
+            f"{_money(overdue_item.get('unpaid', 0))} · {over_when}"
         )
     else:
         lines.append("⏳ 下一笔：目前没有待发工资")
@@ -1061,12 +1195,26 @@ def payroll_center_text(payroll: dict, nickname: str) -> str:
     icon = {"paid": "✅", "partial": "◐", "due": "⚠️", "pending": "·"}
     for item in reversed(entries):
         status = str(item.get("status") or "pending")
+        deduction = round(float(item.get("deduction_total", 0) or 0), 2)
+        short_label = "还差" if item.get("paid", 0) > 0 and item.get("unpaid", 0) > 0 else "未发"
+        detail = (
+            f"应发 {_money(item.get('due', 0))}"
+            if deduction <= 0
+            else (
+                f"扣款前 {_money(item.get('pay_before_deductions', 0))}"
+                f" · 扣款 -{_money(deduction)}"
+                f" → 应发 {_money(item.get('due', 0))}"
+            )
+        )
+        special = round(float(item.get("special_bonus", 0) or 0), 2)
+        if special > 0:
+            detail += f" · 含特殊日 +{_money(special)}"
         lines.append(
             f"{icon.get(status, '·')} {item.get('month_label', '')}工资"
             f"（{item.get('stage_label', '')}）"
-            f" 应发 {_money(item.get('due', 0))}"
+            f" {detail}"
             f" · 已到账 {_money(item.get('paid', 0))}"
-            f" · 未发 {_money(item.get('unpaid', 0))}"
+            f" · {short_label} {_money(item.get('unpaid', 0))}"
             f" · {item.get('payday_label', '')}发"
             f"【{item.get('status_label', '')}】"
         )
@@ -1085,6 +1233,7 @@ def attendance_html(data: dict) -> str:
     wx_icon = escape(str(data.get("weather_icon") or ""))
     wx_temp = escape(str(data.get("weather_temp") or ""))
     wx_desc = escape(str(data.get("weather_desc") or ""))
+    wx_rain = escape(str(data.get("weather_rain") or ""))
     weather_html = ""
     if wx_icon and wx_temp:
         weather_html = (
@@ -1092,38 +1241,48 @@ def attendance_html(data: dict) -> str:
             f'<span class="wx-t">{wx_temp}</span>'
             f'<span class="wx-d">{wx_desc}</span></div>'
         )
+    if wx_rain:
+        weather_html += f'<div class="wx-rain">{wx_rain}</div>'
     greeting = escape(str(data.get("greeting") or ""))
+    wall = wall_layers(
+        str(data.get("wallpaper") or ""), _clamp_dim(data.get("wall_dim"))
+    )
+    wall_cls = wall_class(str(data.get("wallpaper") or ""))
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8" />
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&display=swap');
 *{{box-sizing:border-box;margin:0;padding:0}}
-body{{width:760px;padding:26px;background:
-  radial-gradient(circle at 12% 0%, rgba(56,189,248,.30), transparent 36%),
+body{{width:900px;padding:26px;background:
+  {wall}radial-gradient(circle at 12% 0%, rgba(56,189,248,.30), transparent 36%),
   radial-gradient(circle at 92% 12%, rgba(244,114,182,.24), transparent 34%),
   linear-gradient(150deg,#050d19 0%,#091522 46%,#0e1626 100%);
-  font-family:'Noto Sans SC',-apple-system,'Microsoft YaHei',sans-serif;
-  color:#f1f6ff;font-weight:500;-webkit-font-smoothing:antialiased}}
+  font-family:'Noto Sans SC','Microsoft YaHei UI','Microsoft YaHei','PingFang SC',sans-serif;
+  color:#f1f6ff;font-weight:500;font-synthesis:none;-webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;text-rendering:geometricPrecision}}
 .card{{position:relative;overflow:hidden;border-radius:30px;padding:28px;
   background:linear-gradient(145deg,rgba(15,29,47,.94),rgba(7,14,26,.96));
   border:1px solid rgba(148,199,255,.2);
   box-shadow:0 24px 70px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.1)}}
+body.has-wall .card{{background:linear-gradient(145deg,rgba(10,20,34,.56),rgba(5,10,20,.66));
+  border-color:rgba(190,215,255,.28);
+  box-shadow:0 22px 58px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.16)}}
 .orb{{position:absolute;border-radius:50%;filter:blur(2px);opacity:.5;pointer-events:none}}
 .orb.a{{width:190px;height:190px;right:-64px;top:-62px;background:radial-gradient(circle,#60a5fa,transparent 68%)}}
 .orb.b{{width:150px;height:150px;left:-58px;bottom:-58px;background:radial-gradient(circle,#f472b6,transparent 70%)}}
 .head{{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;position:relative;z-index:1}}
 .kicker{{font-size:11px;letter-spacing:3px;color:#7dd3fc;font-weight:700}}
-h1{{font-size:31px;line-height:1.2;margin-top:6px;letter-spacing:.5px;font-weight:900;color:#ffffff}}
+h1{{font-size:32px;line-height:1.2;margin-top:6px;letter-spacing:.5px;font-weight:900;color:#ffffff}}
 .name{{font-size:13px;color:#a9bcd5;margin-top:7px;font-weight:500}}
 .date{{text-align:right;color:#b3c5da;font-size:12px;line-height:1.9}}
-.date b{{display:block;color:#ffffff;font-size:20px;font-weight:800}}
+.date b{{display:block;color:#ffffff;font-size:20px;font-weight:800;font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;font-variant-numeric:tabular-nums}}
 .wx{{display:inline-flex;align-items:center;gap:7px;margin-bottom:6px;padding:6px 12px;border-radius:12px;
   background:linear-gradient(135deg,rgba(56,189,248,.16),rgba(255,255,255,.05));
   border:1px solid rgba(125,211,252,.34);box-shadow:0 6px 18px rgba(0,0,0,.22)}}
 .wx .wx-i{{font-size:20px;line-height:1}}
 .wx .wx-t{{font-size:17px;font-weight:800;color:#ffffff;line-height:1}}
 .wx .wx-d{{font-size:11px;color:#cfe0f5;font-weight:700}}
+.wx-rain{{font-size:12px;color:#b5ddff;font-weight:800;line-height:1.5;margin:-2px 0 5px}}
 .status{{display:inline-flex;align-items:center;gap:6px;margin-top:7px;padding:6px 12px;border-radius:999px;
   font-size:12px;font-weight:800;border:1px solid rgba(255,255,255,.12)}}
 .status.live{{background:rgba(250,204,21,.16);color:#ffe28a;border-color:rgba(250,204,21,.34)}}
@@ -1139,22 +1298,29 @@ h1{{font-size:31px;line-height:1.2;margin-top:6px;letter-spacing:.5px;font-weigh
 .glass{{border-radius:20px;padding:18px;background:rgba(255,255,255,.045);
   border:1px solid rgba(148,199,255,.14);backdrop-filter:blur(14px)}}
 .label{{font-size:11px;letter-spacing:1.5px;color:#a9bdd6;font-weight:800}}
-.big{{font-size:42px;font-weight:900;line-height:1;margin-top:9px;
-  background:linear-gradient(120deg,#ffffff,#9ecbff 55%,#c9bcff);-webkit-background-clip:text;background-clip:text;color:transparent}}
+.big{{font-size:48px;font-weight:900;line-height:1.02;margin-top:9px;color:#ffffff;
+  font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;
+  font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1,"lnum" 1;letter-spacing:.3px}}
 .sub{{font-size:12px;color:#b8c9dd;margin-top:9px;line-height:1.7;font-weight:500}}
 .earn{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:11px;
   padding:10px 13px;border-radius:13px;background:rgba(52,211,153,.085);
   border:1px solid rgba(52,211,153,.2)}}
 .earn-k{{font-size:11px;letter-spacing:1px;color:#8ba3bd;font-weight:700}}
-.earn-v{{font-size:23px;font-weight:900;color:#86efac;line-height:1.1}}
+.earn-v{{font-size:26px;font-weight:800;color:#86efac;line-height:1.1;font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;font-variant-numeric:tabular-nums}}
 .earn-f{{margin-left:auto;font-size:11px;color:#9fb4cc;text-align:right;line-height:1.5}}
+.special-note{{margin-top:9px;padding:8px 11px;border-radius:11px;font-size:11.5px;font-weight:700;line-height:1.5;
+  color:#fde68a;background:linear-gradient(100deg,rgba(250,204,21,.15),rgba(250,204,21,.05));
+  border:1px solid rgba(250,204,21,.3)}}
+.special-note b{{font-size:12.5px}}
 .due{{font-size:13px;color:#cbd5e1;margin-top:12px}}
-.due strong{{color:#fbbf24;font-size:24px;font-weight:800;margin-left:4px}}
+.due strong{{color:#fbbf24;font-size:26px;font-weight:800;margin-left:4px;font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;font-variant-numeric:tabular-nums}}
 .three{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px;position:relative;z-index:1}}
 .three .glass{{padding:15px 14px}}
-.three .money{{font-size:22px;margin-top:7px;white-space:nowrap}}
+.three .money{{font-size:24px;margin-top:7px;white-space:nowrap}}
 .three .sub{{font-size:11px;margin-top:7px;line-height:1.55}}
-.money{{font-size:25px;font-weight:800;color:#f8fafc;margin-top:8px;letter-spacing:.2px}}
+.money{{font-size:26px;font-weight:800;color:#f8fafc;margin-top:8px;letter-spacing:.2px;
+  font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;
+  font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1,"lnum" 1}}
 .money.warn{{color:#fbbf24}}
 .money.ok{{color:#86efac}}
 .prev{{margin-top:12px;padding:14px 16px;position:relative;z-index:1}}
@@ -1162,16 +1328,17 @@ h1{{font-size:31px;line-height:1.2;margin-top:6px;letter-spacing:.5px;font-weigh
 .prev-tag{{font-size:11px;font-weight:800;color:#93c5fd;letter-spacing:1px}}
 .prev-row{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:9px}}
 .prev-row .k{{font-size:10px;color:#8ba3bd;letter-spacing:1px}}
-.prev-row .v{{font-size:15px;font-weight:800;color:#e2e8f0;margin-top:3px}}
+.prev-row .v{{font-size:16px;font-weight:800;color:#e2e8f0;margin-top:3px;font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;font-variant-numeric:tabular-nums}}
 .prev-row .v.warn{{color:#fbbf24}}
+.prev-note{{margin-top:8px;font-size:10.5px;line-height:1.5;color:#8ba3bd}}
 .foot{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:12px;position:relative;z-index:1}}
 .foot .glass{{padding:13px 15px}}
-.foot .v{{font-size:16px;font-weight:800;color:#e2e8f0;margin-top:5px}}
+.foot .v{{font-size:17px;font-weight:800;color:#e2e8f0;margin-top:5px;font-family:'Bahnschrift SemiBold','Bahnschrift','Noto Sans SC',sans-serif;font-variant-numeric:tabular-nums}}
 .foot .s{{font-size:11px;color:#9fb4cc;margin-top:5px}}
 .hint{{margin-top:16px;padding-top:14px;border-top:1px solid rgba(148,199,255,.12);
   font-size:11px;color:#7f95ad;position:relative;z-index:1;display:flex;justify-content:space-between;gap:12px}}
 </style></head>
-<body>
+<body class="{wall_cls}">
 <div class="card">
   <span class="orb a"></span><span class="orb b"></span>
   <div class="head">
@@ -1196,6 +1363,7 @@ h1{{font-size:31px;line-height:1.2;margin-top:6px;letter-spacing:.5px;font-weigh
         <span class="earn-v">{escape(str(data.get("today_earned") or "¥0.00"))}</span>
         <span class="earn-f">按 {escape(str(data.get("today_hourly") or "¥0.00/小时"))}<br>已上 {escape(str(data.get("today_hours_value") or "0.0h"))} 累计</span>
       </div>
+      {f'<div class="special-note">★ {escape(str(data.get("today_special_note") or ""))}</div>' if data.get("today_special_note") else ''}
       <div class="due">距下班还剩 <strong>{escape(str(data.get("today_remaining_label") or "—"))}</strong>
         <span style="float:right;color:#93a3c0;font-size:12px">本月还要上 {escape(str(data.get("remaining_work") or "0.0h"))}</span></div>
     </div>
@@ -1227,8 +1395,9 @@ h1{{font-size:31px;line-height:1.2;margin-top:6px;letter-spacing:.5px;font-weigh
     <div class="prev-row">
       <div><div class="k">应发</div><div class="v">{escape(str(data.get("prev_due") or "—"))}</div></div>
       <div><div class="k">已到账</div><div class="v">{escape(str(data.get("prev_paid") or "—"))}</div></div>
-      <div><div class="k">未发</div><div class="v warn">{escape(str(data.get("prev_unpaid") or "—"))}</div></div>
+      <div><div class="k">{escape(str(data.get("prev_short_label") or "未发"))}</div><div class="v warn">{escape(str(data.get("prev_unpaid") or "—"))}</div></div>
     </div>
+    {('<div class="prev-note">' + escape(str(data.get("prev_breakdown"))) + '</div>') if data.get("prev_breakdown") else ''}
   </div>
 
   <div class="foot">

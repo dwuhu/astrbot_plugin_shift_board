@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import io
 import json
@@ -34,6 +35,8 @@ from . import render
 from .planner import (
     DaySlot,
     Profile,
+    billable_span,
+    billable_start,
     build_month_schedule_for,
     covering_punch,
     format_hhmm,
@@ -44,11 +47,17 @@ from .planner import (
     overlapping_punch,
     parse_hhmm,
     parse_month,
+    shift_is_night,
     shift_minutes,
     shift_month,
+    shift_preset,
+    shift_range_label,
     shift_type_label,
     stage_label,
     summarize,
+    wallpaper_label,
+    wallpaper_mode,
+    wallpaper_pick,
     week_range,
 )
 from .store import ShiftStore, UserRecord
@@ -79,7 +88,7 @@ _T2I_ATTENDANCE_OPTIONS = {
     "type": "png",
     "scale": "device",
     "device_scale_factor_level": "ultra",
-    "viewport_width": 760,
+    "viewport_width": 900,
 }
 _PREFIX_RE = re.compile(r"^[\s/!#！。，,]+")
 
@@ -108,10 +117,167 @@ _WEATHER_ICONS = (
 
 
 def _weather_icon(text: str) -> str:
+    """取天气现象对应的图标；有「转」时优先取转变后的天气。"""
+    raw = str(text or "")
+    if "转" in raw:
+        raw = raw.rsplit("转", 1)[-1]
     for key, icon in _WEATHER_ICONS:
-        if key in str(text or ""):
+        if key in raw:
             return icon
     return "🌡"
+
+
+_WEATHER_TERMS = (
+    "雷阵雨",
+    "雨夹雪",
+    "小到中雨",
+    "中到大雨",
+    "大到暴雨",
+    "暴雨",
+    "大雨",
+    "中雨",
+    "小雨",
+    "阵雨",
+    "小雪",
+    "中雪",
+    "大雪",
+    "多云",
+    "阴",
+    "晴",
+    "雾",
+    "霾",
+    "大风",
+    "沙尘",
+    "浮尘",
+)
+
+
+def _strip_weather_noise(text: str) -> str:
+    """把空白和标点去掉，只用来做「原文里到底有没有这句」的比对。"""
+    return re.sub(r"[\s，。；、,.;:：·|/（）()\[\]【】\"'“”‘’]+", "", str(text or ""))
+
+
+def _extract_weather_condition(text: str) -> str:
+    """从一段文字里抽出天气现象，优先保留「多云转阴」这种转变关系。"""
+    raw = re.sub(r"\s+", "", str(text or ""))
+    terms = "|".join(_WEATHER_TERMS)
+    transition = re.search(rf"({terms})转({terms})", raw)
+    if transition:
+        return transition.group(0)
+    for term in sorted(_WEATHER_TERMS, key=len, reverse=True):
+        if term in raw:
+            return term
+    return ""
+
+
+def _weather_grounded(value: str, source: str) -> bool:
+    """模型说的天气/温度必须能在搜索结果原文里找到，防止它把明天的天气拼进来。"""
+    needle = _strip_weather_noise(value)
+    if not needle:
+        return False
+    return needle in _strip_weather_noise(source)
+
+
+def _today_weather_excerpt(source: str, day: date) -> str:
+    """只截搜索结果里「今天」附近的一段，避免拿明天或一周预报来顶替。"""
+    raw = str(source or "")
+    markers = ("今天", "今日", "当前", "实时", f"{day.month}月{day.day}日", f"{day.month}/{day.day}")
+    for marker in markers:
+        pos = raw.find(marker)
+        if pos >= 0:
+            return raw[pos : pos + 160]
+    return raw[:240]
+
+
+def _weather_evidence_for_today(text: str, day: date) -> bool:
+    """原文依据必须是今天的天气，不能是明天的预报。"""
+    raw = str(text or "")
+    if any(word in raw for word in ("明天", "后天", "次日", "未来三天", "未来一周")):
+        return False
+    markers = ("今天", "今日", "当前", "实时", f"{day.month}月{day.day}日")
+    return any(marker in raw for marker in markers)
+
+
+def _safe_weather_tip(tip: str, condition: str, temp: str) -> str:
+    """别让提醒说「带伞」但天气其实是多云，现象和提醒必须对得上。"""
+    cleaned = str(tip or "").strip("。；; ")
+    if not cleaned:
+        return ""
+    if "雨" not in condition and any(word in cleaned for word in ("伞", "雨", "降雨")):
+        cleaned = ""
+    if "雪" not in condition and any(word in cleaned for word in ("雪", "防滑")):
+        cleaned = ""
+    if len(cleaned) > 60:
+        cleaned = cleaned[:60].rstrip("，。；,; ") + "。"
+    return cleaned
+
+
+def _rain_hint(condition: str) -> str:
+    """给图片天气下面补一句未来两小时的降雨提示。"""
+    raw = str(condition or "").strip()
+    if not raw:
+        return ""
+    tail = raw.rsplit("转", 1)[-1]
+    if "雨" in raw:
+        return "预计未来2小时：仍有雨，出门带把伞"
+    if "雪" in raw:
+        return "预计未来2小时：有雪，路面湿滑注意安全"
+    if "雷" in raw:
+        return "预计未来2小时：可能有雷雨，别在外面久留"
+    if "阴" in tail:
+        return "预计未来2小时：可能有雨，建议带把伞"
+    if "多云" in tail:
+        return "预计未来2小时：暂时没雨，出门可带把伞备用"
+    if "晴" in tail:
+        return "预计未来2小时：基本不会下雨"
+    return "预计未来2小时：暂无明显降雨"
+
+
+def _format_weather_reply(text: str, results: str, day: date, city: str) -> str:
+    """把模型回复压成一行天气，并用搜索原文校验，防止现象被改写。"""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip().strip("`*# \"'“”")
+    if not raw or "没查到" in raw or "无法" in raw or "抱歉" in raw:
+        return ""
+    parts = [item.strip() for item in raw.split("|")]
+    if len(parts) >= 3:
+        condition_text = parts[0].strip("。；; ")
+        temp_text = parts[1]
+        tip = parts[2]
+        evidence = parts[3].strip("。；; ") if len(parts) >= 4 else ""
+        excerpt = _today_weather_excerpt(results, day)
+
+        # 只信搜索结果里真实出现的内容：模型多写的「转小雨」直接丢掉。
+        if (
+            evidence
+            and _weather_evidence_for_today(evidence, day)
+            and _weather_grounded(evidence, excerpt)
+        ):
+            condition = _extract_weather_condition(evidence) or (
+                condition_text if _weather_grounded(condition_text, evidence) else ""
+            )
+            temp = _weather_temp(evidence) or _weather_temp(temp_text)
+        else:
+            # 优先从「今天」附近那段原文里自己抽，模型写的现象只作后备。
+            condition = _extract_weather_condition(excerpt) or (
+                condition_text if _weather_grounded(condition_text, excerpt) else ""
+            )
+            temp = _weather_temp(excerpt) or (
+                _weather_temp(temp_text) if _weather_grounded(temp_text, excerpt) else ""
+            )
+
+        if not condition:
+            return ""
+        tip = _safe_weather_tip(tip, condition, temp)
+        icon = _weather_icon(condition)
+        head = f"{icon} {temp}".strip()
+        line = f"{head} · {condition}，{tip}。" if tip else f"{head} · {condition}。"
+        return _clothing_hint(_strip_region(line, city))
+
+    if len(raw) > 90:
+        raw = raw[:90].rstrip("，。；,; ") + "。"
+    condition = _extract_weather_condition(raw)
+    head = f"{_weather_icon(condition or raw)} {_weather_temp(raw)}".strip()
+    return _clothing_hint(_strip_region(f"{head} · {raw}", city))
 
 
 def _weather_temp(text: str) -> str:
@@ -123,6 +289,14 @@ def _weather_temp(text: str) -> str:
         if value.endswith(".0"):
             value = value[:-2]
         return f"-{value}°"
+    match = re.search(
+        r"(-?\d{1,2}(?:\.\d)?)\s*(?:到|至|~|～|—|--|-)\s*(\d{1,2}(?:\.\d)?)\s*(?:℃|°C|°|度)", raw
+    )
+    if match:
+        value = match.group(1)
+        if value.endswith(".0"):
+            value = value[:-2]
+        return f"{value}°"
     match = re.search(r"(-?\d{1,2}(?:\.\d)?)\s*(?:℃|°C|°|度)", raw)
     if match:
         value = match.group(1)
@@ -137,6 +311,11 @@ def _weather_temp_number(text: str) -> float | None:
     match = re.search(r"零下\s*(\d{1,2}(?:\.\d)?)", raw)
     if match:
         return -float(match.group(1))
+    match = re.search(
+        r"(-?\d{1,2}(?:\.\d)?)\s*(?:到|至|~|～|—|--|-)\s*(\d{1,2}(?:\.\d)?)\s*(?:℃|°C|°|度)", raw
+    )
+    if match:
+        return float(match.group(1))
     match = re.search(r"(-?\d{1,2}(?:\.\d)?)\s*(?:℃|°C|°|度)", raw)
     if match:
         return float(match.group(1))
@@ -176,10 +355,17 @@ def _greeting_line(
     open_start: str = "",
     remaining_label: str = "",
     shift_start: str = "",
+    done: bool = False,
+    night: bool = False,
 ) -> str:
-    """按时间段和今天的上班状态，给一张有人情味的问候。"""
+    """按时间段和今天的上班状态，给一张有人情味的问候。
+
+    done 表示今天已经打过下班卡，不能再提示「还没打卡」。
+    """
     hour = now.hour
     if kind == "rest":
+        if done:
+            return "今天休息还去加了班，辛苦啦，回去好好歇一歇。"
         if hour < 11:
             return "早上好，今天休息，睡到自然醒也很幸福。"
         if hour < 14:
@@ -191,14 +377,30 @@ def _greeting_line(
         return "今天请假，安心休息，不用惦记工时。"
     if open_start:
         if hour < 11:
-            return "早上好，已经开始上班了，今天也要开开心心。"
+            return (
+                "早上好，夜班还在上，辛苦了，注意别困着。"
+                if night
+                else "早上好，已经开始上班了，今天也要开开心心。"
+            )
         if hour < 14:
             return "中午好，吃饭了吗？再忙也要好好吃饭。"
         if hour < 18:
             if remaining_label and remaining_label not in {"—", "已过下班点"}:
                 return f"下午好，还有 {remaining_label} 下班，晚上准备去哪儿玩？"
             return "下午好，忙完这一段就快收工啦。"
+        if night:
+            return "晚上好，夜班刚开始，记得吃点东西垫一垫。"
         return "晚上好，今天辛苦了，回家好好放松。"
+    if done:
+        if hour < 11:
+            return "早上好，今天的班已经打完了，剩下的时间好好休息。"
+        if hour < 14:
+            return "中午好，今天的卡已经打完，吃顿喜欢的，好好歇一歇。"
+        if hour < 18:
+            return "下午好，今天已经打完下班卡，收工啦，慢慢回家。"
+        if night:
+            return "晚上好，这一班已经打完了，路上注意安全，回去补个觉。"
+        return "晚上好，今天已经打完下班卡，辛苦了，好好放松。"
     if hour < 11:
         if shift_start:
             return f"早上好，今天 {shift_start} 上班，吃个早饭再出发。"
@@ -224,12 +426,16 @@ def _summary_greeting(summary: dict) -> str:
         remaining_label = "已过下班点"
     else:
         remaining_label = "—"
+    today_minutes = int(summary.get("today_minutes") or 0)
+    open_start = summary.get("today_open_start") or ""
     return _greeting_line(
         datetime.now(),
         kind=(today_day.kind if today_day is not None else ""),
-        open_start=summary.get("today_open_start") or "",
+        open_start=open_start,
         remaining_label=remaining_label,
         shift_start=(today_day.start if today_day is not None else ""),
+        done=bool(today_minutes > 0 and not open_start),
+        night=str(summary.get("shift_label") or "").startswith("夜班"),
     )
 
 
@@ -533,6 +739,13 @@ def _day_dict(day) -> dict:
         "absent": day.absent,
         "is_today": day.is_today,
         "is_future": day.is_future,
+        "special_name": day.special_name,
+        "special_mode": day.special_mode,
+        "special_amount": round(day.special_amount, 2),
+        "special_hourly": round(day.special_hourly, 2),
+        "special_pay": round(day.special_pay, 2),
+        "special_bonus": round(day.special_bonus, 2),
+        "special_planned_bonus": round(day.special_planned_bonus, 2),
         "punches": [
             {
                 "id": punch.punch_id,
@@ -597,6 +810,20 @@ def _payday_rule_label(mode: str, day: int) -> str:
     return "当月月底发"
 
 
+def _next_payroll_entries(unpaid_entries: list[dict], today: date) -> tuple[dict | None, dict | None]:
+    """从待发工资里挑出「下一笔」和「最早欠发」。
+
+    下一笔只取发薪日晚于今天的记录，不能让几个月前的欠发一直占着标题；
+    欠发另算，只有确实没有未来待发时，前端才回退显示最早一笔欠发。
+    """
+    upcoming = [item for item in unpaid_entries if date.fromisoformat(item["payday"]) > today]
+    overdue = [item for item in unpaid_entries if date.fromisoformat(item["payday"]) <= today]
+    key = lambda item: (item["payday"], item["salary_month"])
+    next_upcoming = min(upcoming, key=key) if upcoming else None
+    next_overdue = min(overdue, key=key) if overdue else None
+    return next_upcoming, next_overdue
+
+
 def _realtime_net_pay(summary: dict) -> float:
     """当前月按已出勤天数实时累计的到手工资。
 
@@ -607,9 +834,13 @@ def _realtime_net_pay(summary: dict) -> float:
     total_pay = max(0.0, float(summary.get("total_pay", 0.0) or 0.0))
     work_days = max(0, int(summary.get("work_days", 0) or 0))
     attended = max(0, int(summary.get("work_attended_days", 0) or 0))
+    special_total = max(0.0, float(summary.get("special_bonus_total", 0.0) or 0.0))
+    special_earned = max(0.0, float(summary.get("special_bonus_earned", 0.0) or 0.0))
     if str(summary.get("pay_mode") or "") == "monthly" and work_days > 0:
         progress = min(1.0, attended / work_days)
-        return round(total_pay * progress, 2)
+        # 特殊日加成按实际出勤给，不能跟整月工资一起按进度摊薄
+        base_pay = max(0.0, total_pay - special_total)
+        return round(base_pay * progress + special_earned, 2)
     earned = max(0.0, float(summary.get("earned_pay", 0.0) or 0.0))
     fine = max(0.0, float(summary.get("fine_total", 0.0) or 0.0))
     deduction = max(0.0, float(summary.get("deduction_total", 0.0) or 0.0))
@@ -628,6 +859,10 @@ class ShiftBoardPlugin(Star):
         self.config = config or {}
         data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         self.store = ShiftStore(data_dir / "shift_board.db")
+        self.data_dir = data_dir
+        self.plugin_dir = Path(__file__).resolve().parent
+        self.wallpaper_dir = data_dir / "wallpapers"
+        self._wallpaper_cache: dict[str, str] = {}
         self._register_web_apis()
         self._reminder_task: asyncio.Task | None = None
         self._weather_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
@@ -647,10 +882,16 @@ class ShiftBoardPlugin(Star):
             ("day-mark", self.api_day_mark, ["POST"], "标记未上班/请假或恢复工作日"),
             ("deduction/save", self.api_deduction_save, ["POST"], "新增/修改每月扣款"),
             ("deduction/delete", self.api_deduction_delete, ["POST"], "删除每月扣款"),
+            ("special/save", self.api_special_save, ["POST"], "新增/修改特殊日工资"),
+            ("special/delete", self.api_special_delete, ["POST"], "删除特殊日工资"),
             ("background", self.api_background, ["GET"], "读取页面背景设置"),
             ("background/save", self.api_background_save, ["POST"], "保存页面背景设置"),
+            ("wallpaper", self.api_wallpaper, ["GET"], "读取图片壁纸设置"),
+            ("wallpaper/save", self.api_wallpaper_save, ["POST"], "保存图片壁纸设置"),
+            ("wallpaper/delete", self.api_wallpaper_delete, ["POST"], "删除自定义壁纸"),
             ("data/export", self.api_data_export, ["GET"], "导出整库备份 JSON"),
             ("data/import", self.api_data_import, ["POST"], "导入整库备份"),
+            ("account/delete", self.api_account_delete, ["POST"], "注销并删除指定员工记录"),
             ("punches/import", self.api_punches_import, ["POST"], "导入打卡 CSV"),
             ("payroll/save", self.api_payroll_save, ["POST"], "保存发薪规则与提醒"),
             ("payroll/pay", self.api_payroll_pay, ["POST"], "登记某月工资到账"),
@@ -840,6 +1081,7 @@ class ShiftBoardPlugin(Star):
             month_complete=month < current_month,
             fine_total=await self.store.fine_total(user_key, month),
             deductions=await self.store.list_deductions(user_key, month),
+            special_rates=await self.store.list_special_rates(user_key),
         )
         return slots, summary
 
@@ -856,7 +1098,13 @@ class ShiftBoardPlugin(Star):
         punches = await self.store.list_punches(
             user_key, start.isoformat(), end.isoformat()
         )
-        summary = summarize(slots, punches, profile, today=date.today())
+        summary = summarize(
+            slots,
+            punches,
+            profile,
+            today=date.today(),
+            special_rates=await self.store.list_special_rates(user_key),
+        )
         return start, end, slots, summary
 
     async def _day_stats(
@@ -872,7 +1120,13 @@ class ShiftBoardPlugin(Star):
         punches = await self.store.list_punches(
             user_key, day.isoformat(), day.isoformat()
         )
-        summary = summarize([slot], punches, profile, today=date.today())
+        summary = summarize(
+            [slot],
+            punches,
+            profile,
+            today=date.today(),
+            special_rates=await self.store.list_special_rates(user_key),
+        )
         return [slot], summary
 
     async def _day_earnings(
@@ -896,9 +1150,9 @@ class ShiftBoardPlugin(Star):
                 if info.kind == "work" and info.actual_minutes > 0
                 else 0.0
             )
-            return base + overtime, summary
+            return base + overtime + info.special_bonus, summary
         normal = info.normal_minutes / 60 * rate
-        return normal + overtime, summary
+        return normal + overtime + info.special_bonus, summary
 
     async def _annual_income(self, user_key: str, year: str) -> dict:
         """按实际出勤累计年收入：只算已经发生的打卡，不用全月预测。"""
@@ -978,6 +1232,7 @@ class ShiftBoardPlugin(Star):
                 "upcoming_unpaid": 0.0,
                 "paid_total": 0.0,
                 "next": None,
+                "next_overdue": None,
                 "current": None,
                 "previous": None,
                 "calendar": {},
@@ -993,7 +1248,25 @@ class ShiftBoardPlugin(Star):
         entries: list[dict] = []
         for month in months:
             _, summary = await self._month_stats(user_key, month, user.profile)
-            due = round(max(0.0, float(summary.get("total_pay", 0.0) or 0.0)), 2)
+            deduction_total = round(
+                max(0.0, float(summary.get("deduction_total", 0.0) or 0.0)), 2
+            )
+            if month < current_month:
+                # 已结束的月份只认实际打卡赚到的钱，不能拿整月工资当欠发；
+                # 没有打卡的历史月份应发为 0，不再生成凭空的未发工资。
+                due = round(max(0.0, float(summary.get("earned_net", 0.0) or 0.0)), 2)
+                pay_before = round(due + deduction_total, 2)
+                special_bonus = round(
+                    max(0.0, float(summary.get("special_bonus_earned", 0.0) or 0.0)), 2
+                )
+            else:
+                due = round(max(0.0, float(summary.get("total_pay", 0.0) or 0.0)), 2)
+                pay_before = round(
+                    max(0.0, float(summary.get("pay_before_deductions", due) or due)), 2
+                )
+                special_bonus = round(
+                    max(0.0, float(summary.get("special_bonus_total", 0.0) or 0.0)), 2
+                )
             payout = payouts.get(month)
             paid = round(max(0.0, float((payout or {}).get("amount", 0.0) or 0.0)), 2)
             if due <= 0 and paid <= 0:
@@ -1019,6 +1292,14 @@ class ShiftBoardPlugin(Star):
                     ),
                     "pay_mode": summary.get("pay_mode", "hourly"),
                     "due": due,
+                    "pay_before_deductions": pay_before,
+                    "deduction_total": deduction_total,
+                    "deduction_items": list(summary.get("deduction_items") or []),
+                    "special_bonus": special_bonus,
+                    "special_days": int(summary.get("special_days", 0) or 0),
+                    "fine_total": round(
+                        max(0.0, float(summary.get("fine_total", 0.0) or 0.0)), 2
+                    ),
                     "paid": paid,
                     "unpaid": unpaid,
                     "payday": payday.isoformat(),
@@ -1042,11 +1323,7 @@ class ShiftBoardPlugin(Star):
             for item in unpaid_entries
             if date.fromisoformat(item["payday"]) > today
         ]
-        next_entry = (
-            sorted(unpaid_entries, key=lambda item: (item["payday"], item["salary_month"]))[0]
-            if unpaid_entries
-            else None
-        )
+        next_entry, next_overdue = _next_payroll_entries(unpaid_entries, today)
         calendar: dict[str, list[dict]] = {}
         for item in entries:
             calendar.setdefault(item["payday"], []).append(
@@ -1076,6 +1353,7 @@ class ShiftBoardPlugin(Star):
             "upcoming_unpaid": round(sum(item["unpaid"] for item in upcoming_entries), 2),
             "paid_total": round(sum(item["paid"] for item in entries), 2),
             "next": next_entry,
+            "next_overdue": next_overdue,
             "current": current,
             "previous": previous,
             "calendar": calendar,
@@ -1094,14 +1372,22 @@ class ShiftBoardPlugin(Star):
         today_minutes = int(summary.get("today_minutes") or 0)
         if open_start:
             status_label, status_class = "上班中", "live"
+            pay_start = str(summary.get("today_open_pay_start") or open_start)
+            pay_end = str(summary.get("today_open_pay_end") or "")
+            start_note = (
+                f" · 按 {pay_start} 起算"
+                if pay_start and pay_start != open_start
+                else ""
+            )
+            end_note = f" · {pay_end} 后不计" if pay_end else ""
             detail = (
-                f"{open_start} 上班 · 本段 "
+                f"{open_start} 打卡{start_note}{end_note} · 本段 "
                 f"{human_minutes(summary.get('today_open_minutes', 0))}"
             )
         elif today_minutes > 0:
             status_label, status_class = "已下班", "done"
             if today_stat:
-                detail = f"{today_stat.start}-{today_stat.end} 已下班"
+                detail = f"{shift_range_label(today_stat.start, today_stat.end)} 已下班"
             else:
                 detail = f"今天累计 {human_minutes(today_minutes)}"
         elif today_stat is not None and today_stat.kind == "rest":
@@ -1116,7 +1402,7 @@ class ShiftBoardPlugin(Star):
             detail = "今天请假，不计薪"
         elif today_stat is not None and today_stat.kind == "work":
             status_label, status_class = "还没上班", "idle"
-            detail = f"排班 {today_stat.start}-{today_stat.end}"
+            detail = f"排班 {shift_range_label(today_stat.start, today_stat.end)}"
         else:
             status_label, status_class = "还没上班", "idle"
             detail = "今天还没有打卡"
@@ -1129,7 +1415,7 @@ class ShiftBoardPlugin(Star):
             remaining_label = "—"
         current = payroll.get("current") or {}
         previous = payroll.get("previous") or {}
-        next_item = payroll.get("next") or {}
+        next_item = payroll.get("next") or payroll.get("next_overdue") or {}
         prev_month = shift_month(month, -1)
         current_paid = round(max(0.0, float(current.get("paid", 0) or 0)), 2)
         month_expected = round(
@@ -1165,14 +1451,74 @@ class ShiftBoardPlugin(Star):
         # 今天这笔按小时实时累计：上了几小时，就加几小时的时薪。
         hourly_rate = round(max(0.0, float(summary.get("hourly_rate") or 0)), 2)
         today_hours = round(today_minutes / 60, 2)
-        today_earned = round(today_hours * hourly_rate, 2)
+        special_rate = 0.0
+        special_note = ""
+        if today_stat is not None and today_stat.special_name:
+            special_rate = round(max(0.0, float(today_stat.special_hourly or 0)), 2)
+            if today_stat.special_mode == "day":
+                special_note = (
+                    f"{today_stat.special_name} · 日薪 ¥{today_stat.special_amount:,.2f}"
+                )
+            else:
+                special_note = (
+                    f"{today_stat.special_name} · 时薪 ¥{today_stat.special_amount:,.2f}/小时"
+                )
+            if today_minutes > 0 and today_stat.special_bonus > 0:
+                special_note += f" · 全天比平时多 ¥{today_stat.special_bonus:,.2f}"
+            elif today_minutes > 0:
+                special_note += " · 低于原工资，按原工资算"
+            elif today_minutes <= 0:
+                special_note += " · 今天上班按这个算"
+        if special_rate > 0 and today_minutes > 0 and today_stat and today_stat.special_bonus > 0:
+            base_minutes = (
+                int(summary.get("daily_minutes") or 0)
+                if today_stat.kind == "rest"
+                else min(today_stat.planned_minutes, int(summary.get("daily_minutes") or 0))
+            ) or today_stat.planned_minutes or 60
+            normal_today = min(today_minutes, base_minutes)
+            over_today = max(0, today_minutes - base_minutes)
+            today_earned = round(
+                normal_today / 60 * special_rate
+                + over_today / 60 * special_rate * float(summary.get("overtime_rate") or 1.5),
+                2,
+            )
+            pay_formula = f"¥{special_rate:,.2f}/小时 × {normal_today / 60:g}h"
+            if over_today > 0:
+                pay_formula += f" + 加班 {over_today / 60:g}h × {float(summary.get('overtime_rate') or 1.5):g}"
+        else:
+            today_earned = round(today_hours * hourly_rate, 2)
+            pay_formula = f"¥{hourly_rate:,.2f}/小时 × {today_hours:g}h"
+
         prev_paid = round(max(0.0, float(previous.get("paid", 0) or 0)), 2)
+        prev_unpaid = round(max(0.0, float(previous.get("unpaid", 0) or 0)), 2)
+        prev_deduction = round(
+            max(0.0, float(previous.get("deduction_total", 0) or 0)), 2
+        )
+        prev_before = round(
+            max(0.0, float(previous.get("pay_before_deductions", 0) or 0)), 2
+        )
+        prev_short_label = (
+            "还差" if previous and prev_paid > 0.009 and prev_unpaid > 0.009 else "未发"
+        )
+        prev_breakdown = ""
+        if previous and prev_deduction > 0:
+            names = "、".join(
+                str(item.get("name") or "其他")
+                for item in previous.get("deduction_items") or []
+                if float(item.get("amount") or 0) > 0
+            )
+            prev_breakdown = (
+                f"扣款前 ¥{prev_before:,.2f} · 扣款 -¥{prev_deduction:,.2f}"
+                + (f"（{names}）" if names else "")
+            )
         greeting = _greeting_line(
             datetime.now(),
             kind=(today_stat.kind if today_stat is not None else ""),
             open_start=(open_start or ""),
             remaining_label=remaining_label,
             shift_start=(today_stat.start if today_stat is not None else ""),
+            done=status_class == "done",
+            night=str(summary.get("shift_label") or "").startswith("夜班"),
         )
         weather = weather or {}
         return {
@@ -1181,6 +1527,7 @@ class ShiftBoardPlugin(Star):
             "weather_icon": weather.get("icon", ""),
             "weather_temp": weather.get("temp", ""),
             "weather_desc": weather.get("desc", ""),
+            "weather_rain": weather.get("rain", ""),
             "weather_text": weather.get("line", ""),
             "date_label": f"{today.month}月{today.day}日",
             "now_label": f"现在 {summary.get('now_label', _now_hhmm())}",
@@ -1188,12 +1535,11 @@ class ShiftBoardPlugin(Star):
             "status_class": status_class,
             "today_minutes_label": human_minutes(today_minutes) if today_minutes else "0小时",
             "today_detail": detail,
-            "today_hourly": f"¥{hourly_rate:,.2f}/小时",
+            "today_hourly": f"¥{(special_rate if special_rate > 0 else hourly_rate):,.2f}/小时",
+            "today_special_note": special_note,
             "today_hours_value": f"{today_hours:g}h",
             "today_earned": f"¥{today_earned:,.2f}",
-            "today_pay_formula": (
-                f"¥{hourly_rate:,.2f}/小时 × {today_hours:g}h"
-            ),
+            "today_pay_formula": pay_formula,
             "today_remaining_label": remaining_label,
             "month_label": month_label(month),
             "month_due": f"¥{month_expected:,.2f}",
@@ -1210,8 +1556,10 @@ class ShiftBoardPlugin(Star):
             ),
             "prev_paid": f"¥{prev_paid:,.2f}" if previous else "—",
             "prev_unpaid": (
-                f"¥{float(previous.get('unpaid', 0) or 0):,.2f}" if previous else "—"
+                f"¥{prev_unpaid:,.2f}" if previous else "—"
             ),
+            "prev_short_label": prev_short_label if previous else "未发",
+            "prev_breakdown": prev_breakdown,
             "unpaid_total": f"¥{unpaid_total:,.2f}",
             "older_unpaid": f"¥{older_unpaid:,.2f}",
             "due_unpaid": f"¥{float(payroll.get('due_unpaid', 0) or 0):,.2f}",
@@ -1495,6 +1843,8 @@ class ShiftBoardPlugin(Star):
 
     async def _check_overtime_alert(self, user: UserRecord, now: datetime) -> None:
         """上着班超过每日标准工时时，推送一次加班提醒（按天只发一次）。"""
+        if not user.profile.overtime_enabled:
+            return
         for base in (now.date(), now.date() - timedelta(days=1)):
             slot = await self._slot_for_day(user.user_key, base, user.profile)
             if slot is None or slot.kind != "work":
@@ -1508,9 +1858,19 @@ class ShiftBoardPlugin(Star):
             closed_minutes = sum(
                 max(0, int(item.minutes or 0)) for item in punches if not item.is_open
             )
-            live_minutes = shift_minutes(
-                opened.start, _now_hhmm(), user.profile.break_minutes
+            live_minutes = 0
+            now_hhmm = _now_hhmm()
+            pay_start = billable_start(
+                base.isoformat(),
+                opened.start,
+                now_hhmm,
+                slot.start,
+                slot.end,
             )
+            if pay_start is not None:
+                live_minutes = shift_minutes(
+                    pay_start, now_hhmm, user.profile.break_minutes
+                )
             worked = closed_minutes + max(0, live_minutes)
             threshold = int(round(user.profile.standard_hours * 60))
             if worked < threshold:
@@ -1597,11 +1957,14 @@ class ShiftBoardPlugin(Star):
         when = "今天上班通勤时段" if kind == "in" else "今天傍晚下班和明天上班"
         prompt = (
             f"城市：{city}\n日期：{date_text}\n时段：{when}\n"
-            f"班次：{slot.start}-{slot.end}\n\n"
-            f"联网搜索结果：\n{results[:3000]}\n\n"
-            "请只根据上面的搜索结果，输出三段，用竖线分隔："
-            "天气现象|当前气温|一句穿衣或带伞提醒。"
-            "例如：多云|18℃|早晚偏凉，带件薄外套。"
+            f"班次：{shift_range_label(slot.start, slot.end)}\n\n"
+            f"联网搜索结果：\n{results[:4000]}\n\n"
+            "请只根据上面的搜索结果，输出四段，用竖线分隔："
+            "天气现象|当前气温|一句穿衣或带伞提醒|原文依据。"
+            "原文依据必须从搜索结果里原样复制一句包含今天天气的短句，不得改写。"
+            "搜索结果可能包含明天、后天或一周预报：只取今天这个日期，"
+            "不要把明天的雨或后天的阴拼进今天。"
+            "例如：多云转阴|18℃|早晚偏凉，带件薄外套。|今天多云转阴，气温18到22℃。"
             "不要城市、日期、链接、来源、Markdown。"
             "如果结果不足以判断天气，只输出：天气信息暂时没查到。"
         )
@@ -1611,32 +1974,14 @@ class ShiftBoardPlugin(Star):
                 prompt=prompt,
                 system_prompt=(
                     "你是天气播报员。严格依据联网搜索结果，不补充常识、不编造温度；"
-                    "只输出「现象|气温|提醒」三段，不要解释。"
+                    "只输出「现象|气温|提醒|原文」四段，不要解释。"
+                    "天气现象和原文依据都必须来自搜索结果，改一个字都算错。"
                 ),
             ),
             timeout=30,
         )
         text = re.sub(r"\s+", " ", str(response.completion_text or "")).strip()
-        text = text.strip("`*# \"'“”")
-        if not text or "没查到" in text or "无法" in text or "抱歉" in text:
-            return ""
-        parts = [item.strip() for item in text.split("|")]
-        if len(parts) >= 3:
-            condition, temp_text, tip = parts[0], parts[1], parts[2]
-            icon = _weather_icon(condition)
-            temp = _weather_temp(temp_text) or _weather_temp(text)
-            tip = tip.strip("。；; ")
-            if len(tip) > 60:
-                tip = tip[:60].rstrip("，。；,; ") + "。"
-            head = f"{icon} {temp}".strip()
-            middle = condition.strip("。；; ")
-            line = f"{head} · {middle}，{tip}。" if tip else f"{head} · {middle}。"
-            return _clothing_hint(_strip_region(line, city))
-        if len(text) > 90:
-            text = text[:90].rstrip("，。；,; ") + "。"
-        return _clothing_hint(
-            _strip_region(f"{_weather_icon(text)} {_weather_temp(text)} · {text}".strip(), city)
-        )
+        return _format_weather_reply(text, results, day, city)
 
     async def _weather_brief(self, user: UserRecord) -> dict:
         """给考勤图 / 排班图用的短天气：只留图标、温度和天气现象，不带地区。"""
@@ -1661,6 +2006,7 @@ class ShiftBoardPlugin(Star):
             "icon": icon or "🌡",
             "temp": temp,
             "desc": desc,
+            "rain": _rain_hint(desc),
             "line": line,
         }
 
@@ -1698,7 +2044,7 @@ class ShiftBoardPlugin(Star):
             )
         )
         when = "今天" if kind == "in" else "今天傍晚 明天"
-        query = f"{city} {when} 天气 气温 降雨 {day.month}月{day.day}日"
+        query = f"{city} {when} 实时天气 天气现象 气温 {day.month}月{day.day}日"
         result = await asyncio.wait_for(tool.call(runtime, query=query), timeout=20)
         text = result if isinstance(result, str) else str(result or "")
         if not text or text.startswith("Error"):
@@ -1734,7 +2080,10 @@ class ShiftBoardPlugin(Star):
         """查看全部指令（优先发图片）"""
         try:
             url = await self.html_render(
-                render.help_html(),
+                render.help_html(
+                    wallpaper=await self._wallpaper_for("help"),
+                    wall_dim=await self._wall_veil(),
+                ),
                 {},
                 return_url=True,
                 options=_T2I_HELP_OPTIONS,
@@ -1877,7 +2226,7 @@ class ShiftBoardPlugin(Star):
         detail = "、".join(f"{day}日" for day in days)
         yield event.plain_result(
             f"✅ {month_label(month)}休息日已定为 {len(days)} 天：{detail}\n"
-            f"其余 {summary['work_days']} 天按 {profile.shift_start}-{profile.shift_end}"
+            f"其余 {summary['work_days']} 天按 {shift_range_label(profile.shift_start, profile.shift_end)}"
             f"（{shift_type_label(profile)}）上班，计划 {human_minutes(summary['planned_minutes'])}。"
         )
 
@@ -2033,9 +2382,10 @@ class ShiftBoardPlugin(Star):
         args = _message_args(event)
         if len(args) < 2:
             yield event.plain_result(
-                f"当前班次 {user.profile.shift_start}-{user.profile.shift_end}"
-                f"，每班扣休 {user.profile.break_minutes} 分钟。\n"
-                "改班次：/排班 时间 09:00 18:00 60\n"
+                f"当前班次 {shift_range_label(user.profile.shift_start, user.profile.shift_end)}"
+                f"（{shift_type_label(user.profile)}），每班扣休 {user.profile.break_minutes} 分钟。\n"
+                "换白班 / 夜班：/排班 班次 白班　/排班 班次 夜班\n"
+                "改具体时间：/排班 时间 09:00 18:00 60\n"
                 "夜班也支持：/排班 时间 22:00 06:00 30"
             )
             return
@@ -2058,9 +2408,146 @@ class ShiftBoardPlugin(Star):
         month = f"{date.today():%Y-%m}"
         await self._rebuild_month(updated.user_key, month, updated.profile)
         yield event.plain_result(
-            f"✅ 班次已更新：{start}-{end}，扣休 {break_minutes} 分钟，"
+            f"✅ 班次已更新：{shift_range_label(start, end)}，扣休 {break_minutes} 分钟，"
             f"每班 {human_minutes(updated.profile.daily_minutes)}。本月班表已重排。"
         )
+
+    @shift_group.command("班次", alias={"轮班", "白班", "夜班", "换班"})
+    async def shift_shift_type(self, event: AstrMessageEvent):
+        """手动选择白班 / 夜班（工厂两班倒）"""
+        user = await self._user(event)
+        args = _message_args(event)
+        raw = (args[0] if args else "").strip()
+        preset = shift_preset(raw)
+        if preset is None:
+            yield event.plain_result(
+                f"当前班次 {shift_range_label(user.profile.shift_start, user.profile.shift_end)}"
+                f"（{shift_type_label(user.profile)}），每班 {human_minutes(user.profile.daily_minutes)}。\n"
+                "换班：/排班 班次 白班 → 08:00-20:00\n"
+                "　　　/排班 班次 夜班 → 20:00-次日 08:00\n"
+                "要自己填时间：/排班 时间 09:00 18:00 60"
+            )
+            return
+        start, end = preset
+        updated = await self.store.update_profile(
+            user.user_key, shift_start=start, shift_end=end
+        )
+        if updated is None:
+            yield event.plain_result("保存失败，请稍后再试。")
+            return
+        month = f"{date.today():%Y-%m}"
+        await self._rebuild_month(updated.user_key, month, updated.profile)
+        yield event.plain_result(
+            f"✅ 已切换{shift_type_label(updated.profile)}："
+            f"{shift_range_label(start, end)}，每班 {human_minutes(updated.profile.daily_minutes)}。"
+            "本月班表已按新班次重排，打卡按新班次算工时。"
+        )
+
+    @shift_group.command("壁纸", alias={"背景图", "wallpaper"})
+    async def shift_wallpaper(self, event: AstrMessageEvent):
+        """给排班图 / 今日考勤换壁纸：自动、固定某一张、随机或关闭"""
+        args = _message_args(event)
+        raw = (args[0] if args else "").strip()
+        setting = await self._wall_setting()
+        if not raw:
+            mode_text = {
+                "auto": "自动（宽图用 1、3，竖图用 2）",
+                "random": "随机",
+                "fixed": f"固定 {wallpaper_label(setting['fixed'])}",
+                "off": "关闭",
+            }[setting["mode"]]
+            yield event.plain_result(
+                f"当前壁纸：{mode_text}\n"
+                "切换：/排班 壁纸 自动 → 排班图和帮助图用 1、3，考勤图用 2\n"
+                "　　　/排班 壁纸 随机 → 每张都从全部里抽\n"
+                "　　　/排班 壁纸 1 / 2 / 3 → 固定用这一张\n"
+                "　　　/排班 壁纸 关闭 → 不套壁纸\n"
+                "单张开关：/排班 壁纸 排班图 开|关、壁纸 考勤图 开|关、壁纸 帮助图 开|关\n"
+                "传自己的图：后台「出图壁纸」卡片上传，上传后自动设为固定。"
+            )
+            return
+        target_key = {
+            "排班图": "schedule",
+            "排班表": "schedule",
+            "排班": "schedule",
+            "考勤图": "attendance",
+            "考勤表": "attendance",
+            "考勤": "attendance",
+            "帮助图": "help",
+            "帮助表": "help",
+            "帮助": "help",
+        }.get(raw)
+        if target_key:
+            second = (args[1] if len(args) > 1 else "").strip()
+            name = self._WALL_TARGET_NAMES[target_key]
+            if not second:
+                state = "开" if setting["targets"][target_key] else "关"
+                yield event.plain_result(
+                    f"{name} 现在{state}壁纸。切换：/排班 壁纸 {raw} 开 / 关"
+                )
+                return
+            want = second in {"开", "开启", "on", "是", "1", "用"}
+            if not want and second not in {"关", "关闭", "off", "否", "0", "不用"}:
+                yield event.plain_result(f"「{second}」没看懂，请用 开 或 关。")
+                return
+            targets = dict(setting["targets"])
+            targets[target_key] = want
+            await self.store.set_setting(
+                "wallpaper",
+                json.dumps(
+                    {
+                        "mode": setting["mode"],
+                        "fixed": setting["fixed"],
+                        "dim": setting["dim"],
+                        "targets": targets,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            yield event.plain_result(
+                f"✅ {name}已{'套' if want else '不套'}壁纸，下次生成时生效。"
+            )
+            return
+        if raw in {"1", "2", "3"}:
+            target = f"w{raw}"
+            ids = self._wall_ids()
+            if target not in ids:
+                yield event.plain_result("没有这张壁纸，后台「壁纸」卡片里可以看有哪些。")
+                return
+            await self.store.set_setting(
+                "wallpaper",
+                json.dumps(
+                    {
+                        "mode": "fixed",
+                        "fixed": target,
+                        "dim": setting["dim"],
+                        "targets": setting["targets"],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            yield event.plain_result(f"✅ 壁纸已固定为{wallpaper_label(target)}，下次生成图片生效。")
+            return
+        mode = wallpaper_mode(raw)
+        if mode is None:
+            yield event.plain_result(
+                "壁纸只认 自动 / 随机 / 固定 / 关闭，或者直接发 1、2、3 选一张。"
+            )
+            return
+        await self.store.set_setting(
+            "wallpaper",
+            json.dumps(
+                {
+                    "mode": mode,
+                    "fixed": setting["fixed"],
+                    "dim": setting["dim"],
+                    "targets": setting["targets"],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        label = {"auto": "自动", "random": "随机", "fixed": "固定", "off": "关闭"}[mode]
+        yield event.plain_result(f"✅ 壁纸已设为{label}，下次生成排班图、今日考勤和帮助图时生效。")
 
     @shift_group.command("偏好", alias={"prefer"})
     async def shift_prefer(self, event: AstrMessageEvent):
@@ -2104,6 +2591,8 @@ class ShiftBoardPlugin(Star):
             summary,
             weather=await self._weather_brief(user),
             greeting=_summary_greeting(summary),
+            wallpaper=await self._wallpaper_for("wide"),
+            wall_dim=await self._wall_veil(),
         )
         try:
             url = await self.html_render(
@@ -2131,6 +2620,8 @@ class ShiftBoardPlugin(Star):
         data = await self._attendance_data(
             user, await self._weather_brief(user)
         )
+        data["wallpaper"] = await self._wallpaper_for("tall")
+        data["wall_dim"] = await self._wall_veil()
         try:
             url = await self.html_render(
                 render.attendance_html(data),
@@ -2157,6 +2648,27 @@ class ShiftBoardPlugin(Star):
             )
             return
         yield event.image_result(url)
+
+    @filter.command("注销", alias={"销户", "注销账号"})
+    async def delete_account_command(self, event: AstrMessageEvent):
+        """注销当前账号的全部排班、打卡、工资和设置；必须带「确认」才会删除。"""
+        user = await self._user(event)
+        text = _PREFIX_RE.sub("", (getattr(event, "message_str", "") or "").strip())
+        parts = text.split()
+        word = parts[1] if len(parts) >= 2 else ""
+        if word not in {"确认", "确认注销", "确认删除"}:
+            yield event.plain_result(
+                f"⚠️ 注销会删除 {user.nickname} 的全部记录：所有月份的排班、打卡、"
+                "工时、工资档案、到账记录、扣款、特殊日、提醒和个人设置，删除后无法恢复。\n"
+                "确定要注销，请发送「/注销 确认」；不想注销就发「取消」。"
+            )
+            return
+        counts = await self.store.delete_user(user.user_key)
+        total = sum(counts.values())
+        yield event.plain_result(
+            f"已注销 {user.nickname} 的排班工坊记录，共删除 {total} 条数据。"
+            "下次打卡会重新建一份空白档案。"
+        )
 
     # ------------------------------------------------------------------ #
     # /发薪
@@ -2342,7 +2854,22 @@ class ShiftBoardPlugin(Star):
         slot = await self._slot_for_day(user.user_key, open_day, user.profile)
         deduct = user.profile.break_minutes if (slot and slot.is_work) else 0
         end = _now_hhmm()
-        minutes = shift_minutes(opened.start, end, deduct)
+        pay_start = opened.start
+        pay_end = end
+        if slot is not None and slot.is_work:
+            span = billable_span(
+                open_day.isoformat(),
+                opened.start,
+                end,
+                slot.start,
+                slot.end,
+                bool(user.profile.overtime_enabled),
+            )
+            if span is None:
+                pay_start, pay_end = None, ""
+            else:
+                pay_start, pay_end = span
+        minutes = 0 if pay_start is None else shift_minutes(pay_start, pay_end, deduct)
         closed = await self.store.close_open_punch(
             user.user_key, opened.day, end, minutes
         )
@@ -2354,6 +2881,8 @@ class ShiftBoardPlugin(Star):
                 "out",
                 {"start": closed.start, "end": closed.end, "minutes": closed.minutes},
                 user.nickname,
+                pay_start=pay_start or "",
+                pay_end=pay_end,
             )
         )
         pay, summary = await self._day_earnings(user, open_day)
@@ -2387,9 +2916,30 @@ class ShiftBoardPlugin(Star):
         open_info = None
         today_minutes = int(summary.get("today_minutes", 0) or 0)
         if opened:
-            open_minutes = shift_minutes(opened.start, _now_hhmm(), 0)
+            slot = await self._slot_for_day(user.user_key, today, user.profile)
+            now_hhmm = _now_hhmm()
+            pay_start = opened.start
+            pay_end = now_hhmm
+            if slot is not None and slot.is_work:
+                span = billable_span(
+                    today.isoformat(),
+                    opened.start,
+                    now_hhmm,
+                    slot.start,
+                    slot.end,
+                    bool(user.profile.overtime_enabled),
+                )
+                if span is None:
+                    pay_start, pay_end = None, ""
+                else:
+                    pay_start, pay_end = span
+            open_minutes = (
+                0 if pay_start is None else shift_minutes(pay_start, pay_end, 0)
+            )
             open_info = {
                 "start": opened.start,
+                "pay_start": pay_start or "",
+                "pay_end": pay_end,
                 "elapsed_minutes": open_minutes,
             }
         yield event.plain_result(
@@ -2609,7 +3159,7 @@ class ShiftBoardPlugin(Star):
         _, summary = await self._month_stats(updated.user_key, month, updated.profile)
         yield event.plain_result(
             f"✅ {month_label(month)} 时薪已设为 ¥{rate:g}/h，加班 ×{overtime:g}，计薪方式「时薪」。\n"
-            f"该月按 {updated.profile.shift_start}-{updated.profile.shift_end} 每班 "
+            f"该月按 {shift_range_label(updated.profile.shift_start, updated.profile.shift_end)} 每班 "
             f"{human_minutes(updated.profile.daily_minutes)}，日薪约 ¥{updated.profile.daily_minutes / 60 * rate:,.2f}。\n"
             f"其他月份工资不受影响。\n\n"
             + render.summary_block(summary)
@@ -2849,7 +3399,7 @@ class ShiftBoardPlugin(Star):
             )
         yield event.plain_result(
             f"💵 {user.nickname} 日薪核算\n"
-            f"班次 {user.profile.shift_start}-{user.profile.shift_end}"
+            f"班次 {shift_range_label(user.profile.shift_start, user.profile.shift_end)}"
             f" · 扣休 {user.profile.break_minutes} 分"
             f" · 有效 {human_minutes(daily_minutes)}\n"
             + daily_text
@@ -3238,7 +3788,7 @@ class ShiftBoardPlugin(Star):
             first_work = next(
                 d for d in summary["days"] if d.kind == "work"
             )
-            extra = f"，班次 {first_work.start}-{first_work.end}"
+            extra = f"，班次 {shift_range_label(first_work.start, first_work.end)}"
         return (
             f"{user.nickname} · {month_label(target)} 排班\n"
             f"月休方案 {user.profile.rest_mode} 天{extra}（{shift_type_label(user.profile)}，每班 {human_minutes(user.profile.daily_minutes)}）\n"
@@ -3275,6 +3825,8 @@ class ShiftBoardPlugin(Star):
             summary,
             weather=await self._weather_brief(user),
             greeting=_summary_greeting(summary),
+            wallpaper=await self._wallpaper_for("wide"),
+            wall_dim=await self._wall_veil(),
         )
         try:
             url = await self.html_render(
@@ -3311,12 +3863,38 @@ class ShiftBoardPlugin(Star):
         else:
             head = (
                 f"今天 {today.month}/{today.day} 上班"
-                f"，班次 {day.start}-{day.end}（{shift_type_label(user.profile)}）"
+                f"，班次 {shift_range_label(day.start, day.end)}（{shift_type_label(user.profile)}）"
                 f"，计划 {human_minutes(day.planned_minutes)}"
             )
         if opened:
-            elapsed = shift_minutes(opened.start, _now_hhmm(), 0)
-            state = f"正在计时，{opened.start} 上班，已过 {human_minutes(elapsed)}"
+            now_hhmm = _now_hhmm()
+            pay_start, pay_end = opened.start, now_hhmm
+            if day.kind == "work":
+                span = billable_span(
+                    today.isoformat(),
+                    opened.start,
+                    now_hhmm,
+                    day.start,
+                    day.end,
+                    bool(user.profile.overtime_enabled),
+                )
+                if span is None:
+                    pay_start, pay_end = "", ""
+                else:
+                    pay_start, pay_end = span
+            elapsed = (
+                0 if not pay_start else shift_minutes(pay_start, pay_end, 0)
+            )
+            notes = []
+            if pay_start and pay_start != opened.start:
+                notes.append(f"按 {pay_start} 起算")
+            if pay_end and pay_end != now_hhmm:
+                notes.append(f"{pay_end} 后不计")
+            note = f"（{' · '.join(notes)}）" if notes else ""
+            state = (
+                f"正在计时，{opened.start} 上班{note}，"
+                f"已过 {human_minutes(elapsed)}"
+            )
         elif punches:
             state = f"已下班，今日实记 {human_minutes(day.actual_minutes)}"
         else:
@@ -3335,6 +3913,8 @@ class ShiftBoardPlugin(Star):
         data = await self._attendance_data(
             user, await self._weather_brief(user)
         )
+        data["wallpaper"] = await self._wallpaper_for("tall")
+        data["wall_dim"] = await self._wall_veil()
         try:
             url = await self.html_render(
                 render.attendance_html(data),
@@ -3582,7 +4162,7 @@ class ShiftBoardPlugin(Star):
         )
         return (
             f"{user.nickname} · 当前设置\n"
-            f"月休 {profile.rest_mode} 天，班次 {profile.shift_start}-{profile.shift_end}"
+            f"月休 {profile.rest_mode} 天，班次 {shift_range_label(profile.shift_start, profile.shift_end)}"
             f"（{shift_type_label(profile)}），每班扣休 {profile.break_minutes} 分钟\n"
             f"计薪 {pay}，每日标准 {profile.standard_hours:g}h，加班倍率 ×{profile.overtime_rate:g}，"
             f"加班提醒 {'开' if user.overtime_alert_enabled else '关'}\n"
@@ -4008,16 +4588,18 @@ class ShiftBoardPlugin(Star):
         rest_days: str = "",
         shift_start: str = "",
         shift_end: str = "",
+        shift_type: str = "",
         break_minutes: str = "",
         daily_hours: str = "",
     ) -> str:
-        """按用户口头的排班说法写入班表：如「月休4天」「5、14、18、25号休息其他都上班」「每天12小时，8点到20点」。
+        """按用户口头的排班说法写入班表：如「月休4天」「5、14、18、25号休息其他都上班」「每天12小时，8点到20点」「我上夜班」。
         只有用户本轮明确说明自己的休息日、班次或每天工时后才调用，不要凭猜测修改排班。
 
         Args:
             month(string): 月份，格式 YYYY-MM；留空表示本月。
             rest_mode(string): 月休天数，只能填 4 / 6 / 8；留空表示不改。
             rest_days(string): 用户点名的休息日期，如 "5,14,18,25"；留空表示按月休天数自动排。
+            shift_type(string): 班次类型，填 "白班" 或 "夜班"；白班为 08:00-20:00，夜班为 20:00-次日 08:00（工厂两班倒）。留空表示不改。
             shift_start(string): 上班时间，如 "08:00"；留空表示不改。
             shift_end(string): 下班时间，如 "20:00"；留空表示不改。
             break_minutes(string): 每班扣休分钟，如 "60"；留空表示不改。
@@ -4040,6 +4622,14 @@ class ShiftBoardPlugin(Star):
                 return "月休只支持 4 / 6 / 8 天，这次没有写库。"
             updates["rest_mode"] = mode
 
+        preset = shift_preset(shift_type)
+        if str(shift_type or "").strip() and preset is None:
+            return "班次类型只认「白班」或「夜班」，这次没有写库。要自己定时间请用 /排班 时间。"
+        if preset is not None:
+            updates["shift_start"], updates["shift_end"] = preset
+            notes.append(
+                "白班 08:00-20:00" if preset[0] == "08:00" else "夜班 20:00-次日 08:00"
+            )
         if str(shift_start or "").strip():
             updates["shift_start"] = normalize_hhmm(shift_start, profile.shift_start)
         if str(shift_end or "").strip():
@@ -4089,7 +4679,8 @@ class ShiftBoardPlugin(Star):
         note_text = f"（{'，'.join(notes)}）" if notes else ""
         return (
             f"{user.nickname} · {month_label(target)} 排班已更新{note_text}\n"
-            f"班次 {profile.shift_start}-{profile.shift_end}（{shift_type_label(profile)}）"
+            f"班次 {shift_range_label(profile.shift_start, profile.shift_end)}"
+            f"（{shift_type_label(profile)}）"
             f"，每班 {human_minutes(profile.daily_minutes)}\n"
             f"工作日 {summary['work_days']} 天，休息日 {summary['rest_days']} 天（{rest_text}）\n"
             f"计划 {human_minutes(summary['planned_minutes'])}，实发 ¥{summary['total_pay']:,.2f}"
@@ -4237,14 +4828,17 @@ class ShiftBoardPlugin(Star):
     async def ai_set_overtime(
         self,
         event: AstrMessageEvent,
+        enabled: str = "",
         multiplier: str = "",
         standard_hours: str = "",
         alert: str = "",
     ) -> str:
-        """设置加班倍率、每日标准工时，以及是否开启加班提醒。
-        只有用户明确提到加班费倍率、8 小时标准或开关加班提醒时才调用。
+        """设置「允许加班」开关、加班倍率、每日标准工时，以及是否开启加班提醒。
+        用户说「今天加班 / 今天不加班 / 允许加班 / 不许加班」时，用 enabled 开或关；
+        只有用户明确提到加班费倍率、8 小时标准或开关加班提醒时才改其他参数。
 
         Args:
+            enabled(string): 允许加班开关，填 "开" 或 "关"；留空不改。开启后超过下班时间才按加班算，关闭后超过下班时间不计。
             multiplier(string): 加班倍率，如 "1.5"；留空不改。
             standard_hours(string): 每日标准工时，如 "8"；留空不改。
             alert(string): 加班提醒开关，填 "开" 或 "关"；留空不改。
@@ -4253,6 +4847,11 @@ class ShiftBoardPlugin(Star):
             return "管理员没有开启「允许 AI 改工资设置」，这次没有写库。可以让用户发 /工薪 加班 1.5。"
         user = await self._user(event)
         fields: dict[str, object] = {}
+        allow = str(enabled or "").strip().lower()
+        if allow in {"开", "开启", "on", "true", "1", "是"}:
+            fields["overtime_enabled"] = True
+        elif allow in {"关", "关闭", "off", "false", "0", "否"}:
+            fields["overtime_enabled"] = False
         value = _number(multiplier)
         if value is not None:
             if not 1 <= value <= 10:
@@ -4270,7 +4869,9 @@ class ShiftBoardPlugin(Star):
             fields["overtime_alert_enabled"] = False
         if not fields:
             return (
-                f"当前加班 ×{user.profile.overtime_rate:g}，每日标准 "
+                f"当前允许加班"
+                f"{'开' if user.profile.overtime_enabled else '关'}，加班 ×"
+                f"{user.profile.overtime_rate:g}，每日标准 "
                 f"{user.profile.standard_hours:g}h，加班提醒"
                 f"{'开' if user.overtime_alert_enabled else '关'}。"
             )
@@ -4280,11 +4881,47 @@ class ShiftBoardPlugin(Star):
         month = f"{date.today():%Y-%m}"
         _, summary = await self._month_stats(updated.user_key, month, updated.profile)
         return (
-            f"已更新：加班 ×{updated.profile.overtime_rate:g}，每日标准 "
+            f"已更新：允许加班"
+            f"{'开' if updated.profile.overtime_enabled else '关'}，加班 ×"
+            f"{updated.profile.overtime_rate:g}，每日标准 "
             f"{updated.profile.standard_hours:g}h，加班提醒"
             f"{'开' if updated.overtime_alert_enabled else '关'}。\n"
             f"本月已加班 {human_minutes(summary['overtime_minutes'])}，"
             f"加班时薪约 ¥{summary['hourly_rate'] * updated.profile.overtime_rate:g}/h。"
+        )
+
+    @filter.llm_tool("shift_delete_account")
+    async def ai_delete_account(
+        self,
+        event: AstrMessageEvent,
+        confirm: str = "",
+    ) -> str:
+        """注销并删除当前说话人的整条排班工坊记录，包括全部月份的排班、打卡、工资、扣款、特殊日和设置。
+        这是不可恢复的操作。用户第一次说「注销 / 不想用了」时，绝对不要填 confirm，先说明后果并让用户回复「确认注销」；
+        只有用户下一条消息明确回复「确认注销」或「确认删除」后，才填 confirm 调用并真正删除。
+
+        Args:
+            confirm(string): 只有用户明确回复「确认注销」时才填 "确认注销"，否则留空。
+        """
+        if not bool(self.config.get("enable_ai_account_delete", True)):
+            return (
+                "管理员关闭了「允许 AI 注销记录」，这次没有删除。"
+                "可以到后台点「注销」按钮，或发送 /注销 确认。"
+            )
+        user = await self._user(event)
+        word = str(confirm or "").strip()
+        if word not in {"确认注销", "确认删除", "确认"}:
+            return (
+                f"⚠️ 注销会把 {user.nickname} 的全部记录一起删掉："
+                "所有月份的排班、打卡、工时、工资档案、到账记录、扣款、特殊日、提醒和个人设置，"
+                "删除后无法恢复。\n"
+                "确定要注销，请回复「确认注销」；不想注销就回复「取消」。"
+            )
+        counts = await self.store.delete_user(user.user_key)
+        total = sum(counts.values())
+        return (
+            f"已注销 {user.nickname} 的排班工坊记录，共删除 {total} 条数据。"
+            "现在这份记录已经清空，下次打卡会重新建一份空白档案。"
         )
 
     # ------------------------------------------------------------------ #
@@ -4305,6 +4942,7 @@ class ShiftBoardPlugin(Star):
             "summary": _summary_dict(summary),
             "annual": annual,
             "payroll": payroll,
+            "special_rates": await self.store.list_special_rates(user_key),
         }
 
     async def api_state(self):
@@ -4374,6 +5012,8 @@ class ShiftBoardPlugin(Star):
                 if not 1 <= standard <= 24:
                     return error_response("每日标准工时需在 1 ~ 24 小时之间")
                 fields["standard_hours"] = standard
+            if "overtime_enabled" in payload:
+                fields["overtime_enabled"] = bool(payload["overtime_enabled"])
             if "overtime_alert_enabled" in payload:
                 fields["overtime_alert_enabled"] = bool(payload["overtime_alert_enabled"])
             if "rest_reminder_enabled" in payload:
@@ -4719,6 +5359,256 @@ class ShiftBoardPlugin(Star):
         return json_response(await self._snapshot(user_key, month))
 
     # ------------------------------------------------------------------ #
+    # WebUI 特殊日工资
+    # ------------------------------------------------------------------ #
+    async def api_special_save(self):
+        payload = await request.json(default={})
+        user_key = str(payload.get("user") or "")
+        record = await self.store.get_user(user_key)
+        if record is None:
+            return error_response("找不到这个用户", status_code=404)
+        name = str(payload.get("name") or "特殊日").strip()[:20] or "特殊日"
+        start_date = str(payload.get("start_date") or "").strip()
+        end_date = str(payload.get("end_date") or start_date).strip()
+        mode = "hour" if str(payload.get("mode") or "").lower() == "hour" else "day"
+        try:
+            amount = float(payload.get("amount"))
+        except (TypeError, ValueError):
+            return error_response("特殊日金额要填数字")
+        if not 0 < amount <= 1000000:
+            return error_response("特殊日金额需在 0 ~ 1000000 之间")
+        special_id = payload.get("id")
+        try:
+            if special_id not in (None, ""):
+                updated = await self.store.update_special_rate(
+                    user_key,
+                    int(special_id),
+                    name=name,
+                    start_date=start_date,
+                    end_date=end_date,
+                    mode=mode,
+                    amount=amount,
+                )
+                if updated is None:
+                    return error_response("这条特殊日工资不存在", status_code=404)
+            else:
+                await self.store.add_special_rate(
+                    user_key,
+                    name=name,
+                    start_date=start_date,
+                    end_date=end_date,
+                    mode=mode,
+                    amount=amount,
+                )
+        except ValueError as exc:
+            return error_response(str(exc))
+        month = parse_month(payload.get("month", ""))
+        return json_response(await self._snapshot(user_key, month))
+
+    async def api_special_delete(self):
+        payload = await request.json(default={})
+        user_key = str(payload.get("user") or "")
+        record = await self.store.get_user(user_key)
+        if record is None:
+            return error_response("找不到这个用户", status_code=404)
+        try:
+            special_id = int(payload.get("id"))
+        except (TypeError, ValueError):
+            return error_response("特殊日工资 ID 不正确")
+        if not await self.store.delete_special_rate(user_key, special_id):
+            return error_response("这条特殊日工资不存在", status_code=404)
+        month = parse_month(payload.get("month", ""))
+        return json_response(await self._snapshot(user_key, month))
+
+    # ------------------------------------------------------------------ #
+    # 图片壁纸：排班图 / 今日考勤生成时套一张背景图
+    # ------------------------------------------------------------------ #
+    _WALL_BUILTIN = ("w1", "w2", "w3")
+    _WALL_MODES = ("auto", "random", "fixed", "off")
+    _WALL_TARGETS = ("schedule", "attendance", "help")
+    _WALL_TARGET_NAMES = {
+        "schedule": "整月排班图",
+        "attendance": "今日考勤图",
+        "help": "帮助图",
+    }
+    _WALL_UPLOAD_MAX_BYTES = 3_500_000
+
+    async def _wall_setting(self) -> dict:
+        raw = await self.store.get_setting("wallpaper", "")
+        data: dict = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except json.JSONDecodeError:
+                data = {}
+        mode = str(data.get("mode") or "auto")
+        raw_targets = data.get("targets")
+        raw_targets = raw_targets if isinstance(raw_targets, dict) else {}
+        targets = {
+            key: bool(raw_targets.get(key, True)) for key in self._WALL_TARGETS
+        }
+        return {
+            "mode": mode if mode in self._WALL_MODES else "auto",
+            "fixed": str(data.get("fixed") or ""),
+            "dim": _clamp_float(data.get("dim"), 0.2, 0.85, 0.55),
+            "targets": targets,
+        }
+
+    def _wall_ids(self) -> list[str]:
+        ids = list(self._WALL_BUILTIN)
+        if self.wallpaper_dir.is_dir():
+            ids.extend(path.stem for path in sorted(self.wallpaper_dir.glob("custom_*.jpg")))
+        return ids
+
+    def _wall_file(self, wallpaper_id: str) -> Path | None:
+        if wallpaper_id in self._WALL_BUILTIN:
+            path = self.plugin_dir / "wallpapers" / f"{wallpaper_id}.jpg"
+        elif wallpaper_id.startswith("custom_"):
+            path = self.wallpaper_dir / f"{wallpaper_id}.jpg"
+        else:
+            return None
+        return path if path.is_file() else None
+
+    def _wall_uri(self, wallpaper_id: str) -> str:
+        cached = self._wallpaper_cache.get(wallpaper_id)
+        if cached is not None:
+            return cached
+        path = self._wall_file(wallpaper_id)
+        if path is None:
+            return ""
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return ""
+        uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+        if len(self._wallpaper_cache) > 12:
+            self._wallpaper_cache.clear()
+        self._wallpaper_cache[wallpaper_id] = uri
+        return uri
+
+    def _wall_thumb(self, wallpaper_id: str) -> str:
+        if wallpaper_id in self._WALL_BUILTIN:
+            thumb = self.plugin_dir / "wallpapers" / "thumb" / f"{wallpaper_id}.jpg"
+            if thumb.is_file():
+                return (
+                    "data:image/jpeg;base64,"
+                    + base64.b64encode(thumb.read_bytes()).decode("ascii")
+                )
+        return self._wall_uri(wallpaper_id)
+
+    async def _wall_veil(self) -> float:
+        """壁纸压暗系数，越小壁纸越亮。"""
+        return (await self._wall_setting())["dim"]
+
+    async def _wallpaper_for(self, kind: str) -> str:
+        """kind="schedule" 整月排班图、"attendance" 今日考勤图、"help" 帮助图。
+
+        三张图各有一个开关，关掉哪张就哪张不出壁纸；旧参数 wide/tall 仍兼容。
+        """
+        kind = {"wide": "schedule", "tall": "attendance"}.get(kind, kind)
+        setting = await self._wall_setting()
+        if not setting["targets"].get(kind, True):
+            return ""
+        pool = "tall" if kind == "attendance" else "wide"
+        picked = wallpaper_pick(pool, setting, self._wall_ids())
+        return self._wall_uri(picked) if picked else ""
+
+    async def _wall_payload(self) -> dict:
+        setting = await self._wall_setting()
+        return {
+            "mode": setting["mode"],
+            "fixed": setting["fixed"],
+            "dim": setting["dim"],
+            "targets": setting["targets"],
+            "target_names": dict(self._WALL_TARGET_NAMES),
+            "items": [
+                {
+                    "id": wallpaper_id,
+                    "label": wallpaper_label(wallpaper_id),
+                    "builtin": wallpaper_id in self._WALL_BUILTIN,
+                    "thumb": self._wall_thumb(wallpaper_id),
+                }
+                for wallpaper_id in self._wall_ids()
+            ],
+        }
+
+    async def api_wallpaper(self):
+        return json_response(await self._wall_payload())
+
+    async def api_wallpaper_save(self):
+        payload = await request.json(default={})
+        payload = payload if isinstance(payload, dict) else {}
+        setting = await self._wall_setting()
+        mode = str(payload.get("mode") or setting["mode"])
+        if mode not in self._WALL_MODES:
+            return error_response("壁纸模式只认 自动 / 随机 / 固定 / 关闭")
+        fixed = str(payload.get("fixed") or "")
+        if fixed and fixed not in self._wall_ids():
+            return error_response("这张壁纸不存在，刷新后再试")
+        dim = _clamp_float(payload.get("dim", setting["dim"]), 0.2, 0.85, 0.55)
+        targets = dict(setting["targets"])
+        incoming = payload.get("targets")
+        if isinstance(incoming, dict):
+            for key in self._WALL_TARGETS:
+                if key in incoming:
+                    targets[key] = bool(incoming[key])
+
+        upload = payload.get("upload")
+        if isinstance(upload, dict):
+            image = str(upload.get("image") or "")
+            if not image.startswith("data:image/"):
+                return error_response("壁纸请上传 jpg / png 图片")
+            encoded = image.split(",", 1)[-1]
+            try:
+                raw = base64.b64decode(encoded, validate=False)
+            except (ValueError, TypeError):
+                return error_response("壁纸图片解析失败，换一张试试")
+            if not raw:
+                return error_response("壁纸图片是空的，换一张试试")
+            if len(raw) > self._WALL_UPLOAD_MAX_BYTES:
+                return error_response("壁纸太大了，请压缩到 3MB 以内")
+            self.wallpaper_dir.mkdir(parents=True, exist_ok=True)
+            name = f"custom_{int(time.time() * 1000)}"
+            (self.wallpaper_dir / f"{name}.jpg").write_bytes(raw)
+            fixed = name
+            mode = "fixed"
+            self._wallpaper_cache.pop(name, None)
+
+        await self.store.set_setting(
+            "wallpaper",
+            json.dumps(
+                {"mode": mode, "fixed": fixed, "dim": dim, "targets": targets},
+                ensure_ascii=False,
+            ),
+        )
+        return json_response(await self._wall_payload())
+
+    async def api_wallpaper_delete(self):
+        payload = await request.json(default={})
+        payload = payload if isinstance(payload, dict) else {}
+        wallpaper_id = str(payload.get("id") or "")
+        if wallpaper_id in self._WALL_BUILTIN:
+            return error_response("内置壁纸不能删除，可以换一张或关掉")
+        path = self._wall_file(wallpaper_id)
+        if path is None:
+            return error_response("这张壁纸不存在", status_code=404)
+        try:
+            path.unlink()
+        except OSError:
+            return error_response("删除失败，请稍后再试")
+        self._wallpaper_cache.pop(wallpaper_id, None)
+        setting = await self._wall_setting()
+        if setting["fixed"] == wallpaper_id:
+            setting["fixed"] = ""
+            await self.store.set_setting(
+                "wallpaper",
+                json.dumps(setting, ensure_ascii=False),
+            )
+        return json_response(await self._wall_payload())
+
+    # ------------------------------------------------------------------ #
     # WebUI 外观：自定义背景
     # ------------------------------------------------------------------ #
     _BG_MAX_CHARS = 6_500_000
@@ -4798,6 +5688,32 @@ class ShiftBoardPlugin(Star):
                 "replace": replace,
                 "counts": counts,
                 "months": _backup_months(backup),
+            }
+        )
+
+    async def api_account_delete(self):
+        """注销员工记录：删除该 user_key 的全部排班、打卡、工资、扣款与个人设置。"""
+        payload = await request.json(default={})
+        user_key = str(payload.get("user") or "").strip()
+        if not user_key:
+            return error_response("没有指定要注销的员工")
+        if str(payload.get("confirm") or "").strip() not in {"确认注销", "确认删除"}:
+            return error_response("注销需要二次确认，请在确认框里再次确认")
+        record = await self.store.get_user(user_key)
+        if record is None:
+            return error_response("找不到这个用户", status_code=404)
+        counts = await self.store.delete_user(user_key)
+        logger.info(
+            "排班工坊：已注销 %s，删除 %s 条记录",
+            user_key,
+            sum(counts.values()),
+        )
+        return json_response(
+            {
+                "ok": True,
+                "deleted": True,
+                "nickname": record.nickname,
+                "counts": counts,
             }
         )
 
